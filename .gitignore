@@ -6,6 +6,12 @@ profiles.json
 state.json
 app.ico
 *.out
+panel.token
+ssh-pids.txt
+app-settings.json
+*.bak
+*.tmp
+job-*
 
 # OS / editor
 Thumbs.db
