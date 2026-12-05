@@ -1,0 +1,14 @@
+# runtime data / logs
+*.log
+*.log.old
+panel.port
+profiles.json
+state.json
+app.ico
+*.out
+
+# OS / editor
+Thumbs.db
+.DS_Store
+.idea/
+.vscode/
