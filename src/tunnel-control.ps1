@@ -499,7 +499,7 @@ function Register-Child($Proc) {
 function Save-ChildPids {
     $lines = New-Object System.Collections.ArrayList
     foreach ($w in $script:Workers) {
-        foreach ($p in @($w.Proc, $(if ($w.Job) { $w.Job.Proc } else { $null }))) {
+        foreach ($p in @($w.Proc, $(if ($w.Job) { $w.Job.Proc } else { $null }), $(if ($w.LockJob) { $w.LockJob.Proc } else { $null }))) {
             if (Test-ProcAlive $p) {
                 try { [void]$lines.Add(('{0},{1}' -f $p.Id, $p.StartTime.ToUniversalTime().Ticks)) } catch { }
             }
@@ -601,7 +601,11 @@ function New-Worker($p) {
         LastTest       = $null
         Lock           = [bool] $p.lock
         LockUser       = [string] $p.lockUser
-        LockUid        = $(if ($p.lockUid) { [int] $p.lockUid } else { 0 })
+        LockUid        = $(if ($p.lockUid) { [long] $p.lockUid } else { 0 })
+        LockMachine    = [string] $p.lockMachine
+        LockAdmin      = [string] $p.lockAdmin
+        LockJob        = $null
+        LockNote       = $null
         Job            = $null
         ErrLog         = (Join-Path $AppDir ('ssh-' + $id + '.log'))
         OutLog         = (Join-Path $AppDir ('ssh-' + $id + '.out'))
@@ -672,7 +676,7 @@ function Save-Profiles {
         $data = [ordered]@{
             version  = 2
             profiles = @($script:Workers | ForEach-Object {
-                [ordered]@{ id = $_.Id; alias = $_.Alias; localPort = $_.LocalPort; remotePort = $_.RemotePort; desired = $_.Desired; lock = [bool] $_.Lock; lockUser = $_.LockUser; lockUid = [int] $_.LockUid }
+                [ordered]@{ id = $_.Id; alias = $_.Alias; localPort = $_.LocalPort; remotePort = $_.RemotePort; desired = $_.Desired; lock = [bool] $_.Lock; lockUser = $_.LockUser; lockUid = [long] $_.LockUid; lockMachine = $_.LockMachine; lockAdmin = $_.LockAdmin }
             })
         }
         Write-TextAtomic -Path $ProfilesFile -Text ($data | ConvertTo-Json -Depth 5)
@@ -822,6 +826,7 @@ function Complete-WorkerExit($w) {
 
 function Update-Worker($w) {
     if ($w.Job) { Update-RemoteJob $w }
+    if ($w.LockJob) { Update-LockJob $w }
     $now = Get-Mono
     if ($w.Proc) {
         if (Test-ProcAlive $w.Proc) {
@@ -1074,6 +1079,9 @@ function Get-WorkerStatus($w) {
         lastTest   = $(if ($w.LastTest) { [ordered]@{ ok = [bool] $w.LastTest.ok; text = $w.LastTest.text; time = $w.LastTest.time } } else { $null })
         lock       = [bool] $w.Lock
         lockUser   = [string] $w.LockUser
+        lockUid    = [long] $w.LockUid
+        locking    = [bool] $w.LockJob
+        lockNote   = $(if ($w.LockNote) { [ordered]@{ ok = [bool] $w.LockNote.ok; text = $w.LockNote.text; time = $w.LockNote.time } } else { $null })
         warnings   = @($warnings)
     }
 }
@@ -1158,40 +1166,176 @@ function Find-RootAlias([string] $Alias) {
     return ''
 }
 
-function Get-RemoteIdentity([string] $Alias) {
-    try {
-        $out = @(& $script:Ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes $Alias 'id -u; id -un' 2>$null)
-        $lines = @($out | ForEach-Object { ([string] $_).Trim() } | Where-Object { $_ })
-        if ($lines.Count -ge 2 -and $lines[0] -match '^\d+$') {
-            return @{ Uid = [int] $lines[0]; User = [string] $lines[1] }
-        }
-    } catch { }
-    return $null
+# ---------------------------------------------------------------------------------------------
+# 限本身份：两步异步执行，不阻塞守护进程主循环
+#   1. ident：以隧道别名登录，读取 UID / 用户名 / 机器标识（普通权限）
+#   2. apply：以同一台服务器的 root 别名执行 lock-enable.sh / lock-disable.sh
+# 第 1 步的输出来自权限较低的账户，进入第 2 步（root）之前必须严格校验，防止注入。
+# ---------------------------------------------------------------------------------------------
+$lockIdentScript = @'
+echo "CADV1_UID=$(id -u)"
+echo "CADV1_USER=$(id -un)"
+m=$(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null)
+[ -n "$m" ] || m="boot:$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+echo "CADV1_MACHINE=$m"
+echo "CADV1_END=1"
+'@
+
+function Get-LockScript([string] $Name, [hashtable] $Values) {
+    $file = Join-Path $PSScriptRoot $Name
+    if (-not (Test-Path -LiteralPath $file)) { throw ('缺少服务端脚本：' + $file + '（请重新运行安装）') }
+    $text = [System.IO.File]::ReadAllText($file).Replace("`r", '')
+    foreach ($k in $Values.Keys) { $text = $text.Replace([string] $k, [string] $Values[$k]) }
+    return $text
 }
 
-function Set-ProfileLock($Worker, [bool] $Enable) {
-    $ident = Get-RemoteIdentity $Worker.Alias
-    if (-not $ident) { return '无法以这条隧道的身份登录服务器，未做任何修改。' }
-    $admin = Find-RootAlias $Worker.Alias
-    if (-not $admin) { return '找不到同一台服务器的 root 别名，无法安装限制规则（改 iptables 需要 root）。' }
-    $file = Join-Path $PSScriptRoot $(if ($Enable) { 'lock-enable.sh' } else { 'lock-disable.sh' })
-    if (-not (Test-Path -LiteralPath $file)) { return ('缺少服务端脚本：' + $file) }
-    $text = (([System.IO.File]::ReadAllText($file) -replace "`r`n","`n") -replace "`r","").Replace('__PORT__', [string] $Worker.RemotePort).Replace('__UID__', [string] $ident.Uid)
-    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($text))
-    $remote = ("printf '%s' '{0}' | base64 -d | sh" -f $b64)
-    try {
-        $out = @(& $script:Ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes $admin $remote 2>&1)
-    } catch {
-        return ('服务器端执行失败：' + $_.Exception.Message)
+function Set-LockNote($w, [bool] $Ok, [string] $Text, [switch] $Quiet) {
+    $w.LockNote = @{ ok = $Ok; text = $Text; time = (Get-Date).ToString('HH:mm:ss') }
+    if (-not $Quiet) {
+        Add-Event ("{0}: {1}" -f $w.Alias, $Text)
+        Write-PanelLog ("[{0}] lock: {1}" -f $w.Alias, $Text)
     }
-    $joined = (@($out | ForEach-Object { ([string] $_).Trim() } | Where-Object { $_ }) -join ' ')
-    if ($joined -notmatch 'OK') { return ('服务器端执行失败：' + $joined) }
-    $Worker.Lock = $Enable
-    $Worker.LockUser = [string] $ident.User
-    $Worker.LockUid = [int] $ident.Uid
-    Write-PanelLog ("[{0}] identity lock={1} user={2} uid={3} port={4}" -f $Worker.Alias, $Enable, $ident.User, $ident.Uid, $Worker.RemotePort)
-    return ''
 }
+
+function Start-LockStep($w, [string] $Alias, [string] $Text, [string] $Phase, $Ctx) {
+    if ($Alias -notmatch $AliasPattern) { return $false }
+    $base = Join-Path $AppDir ('lock-' + $w.Id)
+    $job = @{ Phase = $Phase; Alias = $Alias; Ctx = $Ctx; Proc = $null; In = "$base.in"; Out = "$base.out"; Err = "$base.err"; Deadline = (Get-Mono) + 60 }
+    try {
+        [System.IO.File]::WriteAllText($job.In, $Text.Replace("`r", ''), $script:Utf8NoBom)
+        $proc = Start-Process -FilePath $script:Ssh -ArgumentList ((Get-RemoteSshArgs $Alias) -join ' ') -PassThru -WindowStyle Hidden `
+            -RedirectStandardInput $job.In -RedirectStandardOutput $job.Out -RedirectStandardError $job.Err
+        Register-Child $proc
+        $job.Proc = $proc
+        $w.LockJob = $job
+        Save-ChildPids
+        return $true
+    } catch {
+        Write-PanelLog ("[{0}] lock step start failed: {1}" -f $w.Alias, $_.Exception.Message)
+        return $false
+    }
+}
+
+function Stop-LockJob($w) {
+    $job = $w.LockJob
+    if (-not $job) { return }
+    if (Test-ProcAlive $job.Proc) { try { Stop-Process -Id $job.Proc.Id -Force -ErrorAction SilentlyContinue } catch { } }
+    $w.LockJob = $null
+    foreach ($f in @($job.In, $job.Out, $job.Err)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+}
+
+function Update-LockJob($w) {
+    $job = $w.LockJob
+    if (-not $job) { return }
+    $timedOut = $false
+    if (Test-ProcAlive $job.Proc) {
+        if ((Get-Mono) -lt $job.Deadline) { return }
+        try { Stop-Process -Id $job.Proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+        $timedOut = $true
+    }
+    $w.LockJob = $null
+    Save-ChildPids
+    $data = @{}
+    $errText = ''
+    if (-not $timedOut) {
+        foreach ($line in ((Read-AllShared $job.Out) -split "`r?`n")) {
+            if ($line -match '^CADV1_([A-Z_]+)=(.*)$') { $data[$Matches[1]] = $Matches[2].Trim() }
+        }
+        $errText = (Read-AllShared $job.Err).Trim()
+    }
+    foreach ($f in @($job.In, $job.Out, $job.Err)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    try { Complete-LockStep $w $job $data $timedOut $errText }
+    catch { Set-LockNote $w $false ('处理结果时出错：' + $_.Exception.Message) }
+}
+
+function Complete-LockStep($w, $job, $data, [bool] $TimedOut, [string] $ErrText) {
+    $ctx = $job.Ctx
+    $verb = $(if ($ctx.Enable) { '限制访问' } else { '解除限制' })
+    $unchanged = $(if ($job.Phase -eq 'ident') { '服务器未做任何修改' } else { '结果未知，可以再点一次（操作可重复执行）' })
+    if ($TimedOut) {
+        Set-LockNote $w $false ("{0}失败：{1} 响应超时，{2}。" -f $verb, $job.Alias, $unchanged)
+        return
+    }
+    if (-not $data.ContainsKey('END')) {
+        $hint = [string] (Get-SshErrorHint $ErrText).Text
+        if (-not $hint) { $hint = '没有返回结果' }
+        Set-LockNote $w $false ("{0}失败：无法通过 {1} 执行（{2}），{3}。" -f $verb, $job.Alias, $hint, $unchanged)
+        return
+    }
+
+    if ($job.Phase -eq 'ident') {
+        $uidText = [string] $data['UID']
+        $user = [string] $data['USER']
+        $machine = [string] $data['MACHINE']
+        if ($uidText -notmatch '^\d{1,10}$') {
+            Set-LockNote $w $false ("{0}失败：无法读取 {1} 的 UID，服务器未做任何修改。" -f $verb, $job.Alias)
+            return
+        }
+        if ($machine -notmatch '^(boot:)?[0-9A-Fa-f-]{16,64}$') {
+            Set-LockNote $w $false ("{0}失败：无法读取服务器的机器标识（/etc/machine-id），无法确认 root 别名连到的是同一台机器，服务器未做任何修改。" -f $verb)
+            return
+        }
+        if ($user -notmatch '^[A-Za-z0-9._@-]{1,64}$') { $user = 'uid ' + $uidText }
+        $ctx.Uid = [long] $uidText
+        $ctx.User = $user
+        $ctx.Machine = $machine
+        try {
+            $text = Get-LockScript 'lock-enable.sh' @{ '__PORT__' = [int] $ctx.Port; '__UID__' = $uidText; '__MACHINE__' = $machine }
+        } catch {
+            Set-LockNote $w $false ("{0}失败：{1}" -f $verb, $_.Exception.Message)
+            return
+        }
+        if (-not (Start-LockStep $w $ctx.Admin $text 'apply' $ctx)) {
+            Set-LockNote $w $false ("{0}失败：无法启动 ssh，服务器未做任何修改。" -f $verb)
+            return
+        }
+        Set-LockNote $w $true ("已确认身份 {0}（UID {1}），正在通过 {2} 安装规则…" -f $user, $uidText, $ctx.Admin) -Quiet
+        return
+    }
+
+    # Phase = apply
+    $r = [string] $data['RESULT']
+    $legacy = [string] $data['LEGACY']
+    if ($r -ceq 'OK') {
+        if ($ctx.Enable) {
+            $w.Lock = $true
+            $w.LockUser = [string] $ctx.User
+            $w.LockUid = [long] $ctx.Uid
+            # boot_id 每次开机都会变，不能用于之后解除时的核对
+            $w.LockMachine = $(if (([string] $ctx.Machine).StartsWith('boot:')) { '' } else { [string] $ctx.Machine })
+            $w.LockAdmin = [string] $ctx.Admin
+            $text = ("已限制：服务器 127.0.0.1:{0} 仅 {1}（UID {2}）可用，其他用户无法连接或抢占该端口；规则由 {3} 安装，每 20 秒自检、开机自动恢复。" -f $ctx.Port, $ctx.User, $ctx.Uid, $ctx.Admin)
+        } else {
+            $w.Lock = $false
+            $w.LockUser = ''
+            $w.LockUid = 0
+            $w.LockMachine = ''
+            $w.LockAdmin = ''
+            $text = ("已解除限制：服务器 127.0.0.1:{0} 恢复为所有本机用户可用。" -f $ctx.Port)
+        }
+        if ($legacy) { $text += (" 注意：服务器上还有 FgyTunnel 遗留的 nft 表（{0}），它不受本开关控制，可能继续拦截端口；确认不再需要后可执行 nft delete table {0}。" -f $legacy) }
+        Save-Profiles
+        Set-LockNote $w $true $text
+        return
+    }
+    $detail = [string] $data['DETAIL']
+    $reason = switch ($r) {
+        'NOT_ROOT'        { ('别名 {0} 登录后不是 root，无法修改防火墙' -f $job.Alias) }
+        'WRONG_HOST'      { ('别名 {0} 与 {1} 连到的不是同一台机器（machine-id 不同，可能经过了不同的跳板机），已中止' -f $job.Alias, $ctx.Alias) }
+        'NO_SYSTEMD'      { '服务器没有运行 systemd（常见于容器），无法安装开机自动恢复的规则' }
+        'NO_IPTABLES'     { '服务器上没有 iptables 命令' }
+        'IPTABLES_FAILED' { '服务器拒绝添加 iptables 规则（容器内的 root 通常没有 CAP_NET_ADMIN，或内核缺少 owner/comment 模块）' }
+        'START_FAILED'    { 'systemd 单元启动失败，已自动回滚' }
+        'ENABLE_FAILED'   { '无法设置开机自启，已自动回滚' }
+        'RULES_LEFT'      { '仍有规则未能删除' }
+        'BAD_INPUT'       { '参数无效' }
+        default           { ('未知结果（{0}）' -f $r) }
+    }
+    if ($detail) { $reason += '：' + $detail }
+    $tail = $(if ($r -in @('NOT_ROOT', 'WRONG_HOST', 'NO_SYSTEMD', 'NO_IPTABLES', 'IPTABLES_FAILED', 'BAD_INPUT')) { '服务器未做任何修改。' } else { '' })
+    Set-LockNote $w $false ("{0}失败：{1}。{2}" -f $verb, $reason, $tail)
+}
+
 function Invoke-ProfileAction([string] $Path, $q) {
     switch ($Path) {
         '/api/profile/add' {
@@ -1218,6 +1362,9 @@ function Invoke-ProfileAction([string] $Path, $q) {
             $err = Test-ProfileInput -Alias $alias -LocalPort $local -RemotePort $remote -ExcludeId $w.Id
             if ($err) { return @{ ok = $false; error = $err } }
             if ($alias -eq $w.Alias -and $local -eq $w.LocalPort -and $remote -eq $w.RemotePort) { return @{ ok = $true; unchanged = $true } }
+            if (($w.Lock -or $w.LockJob) -and ($alias -ne $w.Alias -or $remote -ne $w.RemotePort)) {
+                return @{ ok = $false; error = '这条隧道开启了「限本身份」：请先点「解除限制」，再修改 SSH 主机或服务器端口（否则旧端口的规则会一直留在服务器上）。' }
+            }
             Stop-RemoteJob $w
             $wasRunning = ($w.Desired -eq 'running')
             if ($wasRunning) { Stop-Worker $w '配置已修改，正在重启…' }
@@ -1239,7 +1386,12 @@ function Invoke-ProfileAction([string] $Path, $q) {
         '/api/profile/delete' {
             $w = Find-Worker ([string] $q['id'])
             if (-not $w) { return @{ ok = $false; error = '隧道不存在（可能已被删除）。' } }
+            if (($w.Lock -or $w.LockJob) -and [string] $q['force'] -ne '1') {
+                return @{ ok = $false; locked = $true; error = '这条隧道开启了「限本身份」：请先点「解除限制」再删除。服务器已无法访问时可选择「仍要删除」，但服务器上的 cadv1-lock 规则会保留。' }
+            }
+            if ($w.Lock) { Add-Event ("{0}: 强制删除，服务器上的 cadv1-lock-{1} 规则未移除" -f $w.Alias, $w.RemotePort) }
             Stop-RemoteJob $w
+            Stop-LockJob $w
             Stop-Worker $w '已删除'
             $script:Workers = @($script:Workers | Where-Object { $_.Id -ne $w.Id })
             Save-Profiles
@@ -1288,13 +1440,32 @@ function Invoke-ProfileAction([string] $Path, $q) {
         '/api/profile/lock' {
             $w = Find-Worker ([string] $q['id'])
             if (-not $w) { return @{ ok = $false; error = '隧道不存在（可能已被删除）。' } }
-            $enable = ([string] $q['enable'] -eq '1')
-            if ([string] $q['toggle'] -eq '1') { $enable = -not [bool] $w.Lock }
-            $err = Set-ProfileLock -Worker $w -Enable $enable
-            if ($err) { return @{ ok = $false; error = $err } }
-            Save-Profiles
-            Add-Event ("{0}: {1}（仅 {2} 可用）" -f $w.Alias, $(if ($enable) { '已限制访问身份' } else { '已解除访问限制' }), $w.LockUser)
-            return @{ ok = $true; lock = [bool] $w.Lock; lockUser = [string] $w.LockUser }
+            if ($w.LockJob) { return @{ ok = $false; error = '上一次限制/解除操作还在进行中，请稍候。' } }
+            # 显式 enable=1/0：重复点击是幂等的（toggle=1 仅为兼容旧版应用保留）
+            $enable = $null
+            if ([string] $q['enable'] -eq '1') { $enable = $true }
+            elseif ([string] $q['enable'] -eq '0') { $enable = $false }
+            elseif ([string] $q['toggle'] -eq '1') { $enable = -not [bool] $w.Lock }
+            if ($null -eq $enable) { return @{ ok = $false; error = '缺少 enable 参数。' } }
+            $admin = Find-RootAlias $w.Alias
+            if (-not $admin) {
+                return @{ ok = $false; error = '~/.ssh/config 中没有连到同一台服务器（相同 HostName 和端口）且 User 为 root 的别名；修改防火墙需要 root，服务器未做任何修改。' }
+            }
+            $ctx = @{ Enable = $enable; Admin = $admin; Port = $w.RemotePort; Alias = $w.Alias; Uid = 0; User = ''; Machine = '' }
+            if ($enable) {
+                if (-not (Start-LockStep $w $w.Alias $lockIdentScript 'ident' $ctx)) { return @{ ok = $false; error = '无法启动 ssh。' } }
+                Set-LockNote $w $true ("正在以 {0} 登录服务器确认身份…" -f $w.Alias) -Quiet
+            } else {
+                # 解除不需要以隧道身份登录（账户失效也能解除）；仅用开启时记录的 machine-id 核对机器
+                $machine = $(if ($w.LockMachine -match '^[0-9A-Fa-f-]{16,64}$') { $w.LockMachine } else { '' })
+                try {
+                    $text = Get-LockScript 'lock-disable.sh' @{ '__PORT__' = [int] $w.RemotePort; '__MACHINE__' = $machine }
+                } catch { return @{ ok = $false; error = $_.Exception.Message } }
+                if (-not (Start-LockStep $w $admin $text 'apply' $ctx)) { return @{ ok = $false; error = '无法启动 ssh。' } }
+                Set-LockNote $w $true ("正在通过 {0} 解除限制…" -f $admin) -Quiet
+            }
+            Add-Event ("{0}: {1}（通过 {2}）" -f $w.Alias, $(if ($enable) { '开始限制访问身份' } else { '开始解除访问限制' }), $admin)
+            return @{ ok = $true; pending = $true }
         }
         '/api/profile/test' {
             $w = Find-Worker ([string] $q['id'])
@@ -1545,6 +1716,7 @@ function Start-DaemonLoop {
         try { $listener.Stop() } catch { }
         foreach ($w in $script:Workers) {
             Stop-RemoteJob $w
+            Stop-LockJob $w
             Stop-Worker $w '守护进程已退出，隧道已停止'
         }
         Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue

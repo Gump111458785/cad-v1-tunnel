@@ -608,9 +608,13 @@ $script:CardXaml = @'
       <TextBlock Text="→" FontSize="13" Foreground="{DynamicResource DimBrush}" Margin="12,0,12,0" VerticalAlignment="Center"/>
       <TextBlock Text="服务器" FontSize="11.5" Foreground="{DynamicResource DimBrush}" VerticalAlignment="Center"/>
       <TextBlock x:Name="RemoteText" FontFamily="Cascadia Mono, Consolas" FontSize="13" Margin="6,0,0,0" VerticalAlignment="Center"/>
+      <Border x:Name="LockBadge" CornerRadius="9" Padding="8,1" Margin="12,0,0,0" Background="#1E1E22" VerticalAlignment="Center" Visibility="Collapsed">
+        <TextBlock x:Name="LockText" FontSize="11" Foreground="#C8C8CE"/>
+      </Border>
     </StackPanel>
     <TextBlock x:Name="DetailText" Margin="21,8,0,0" FontSize="12" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap"/>
     <TextBlock x:Name="TestText" Margin="21,4,0,0" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed"/>
+    <TextBlock x:Name="LockNoteText" Margin="21,4,0,0" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed"/>
     <StackPanel x:Name="WarnPanel" Margin="21,2,0,0"/>
     <DockPanel Margin="21,12,0,0" LastChildFill="False">
       <Button x:Name="BtnToggle" Style="{DynamicResource BtnSm}" MinWidth="58"/>
@@ -949,14 +953,15 @@ function New-Card([string] $Id) {
     $root = [Windows.Markup.XamlReader]::Parse($script:CardXaml)
     $c = @{ Id = $Id; Root = $root; LogOpen = $false; WarnSig = $null; ToggleMode = ''; Data = $null }
     foreach ($n in @('Dot', 'AliasText', 'HostText', 'Pill', 'StateText', 'LocalText', 'RemoteText', 'DetailText', 'TestText',
-            'WarnPanel', 'BtnToggle', 'BtnRestart', 'BtnTest', 'BtnCopy', 'BtnLock', 'BtnEdit', 'BtnLog', 'BtnDelete', 'LogBorder', 'LogBox')) {
+            'WarnPanel', 'BtnToggle', 'BtnRestart', 'BtnTest', 'BtnCopy', 'BtnLock', 'BtnEdit', 'BtnLog', 'BtnDelete', 'LogBorder', 'LogBox',
+            'LockBadge', 'LockText', 'LockNoteText')) {
         $c[$n] = $root.FindName($n)
     }
     foreach ($b in @('BtnToggle', 'BtnRestart', 'BtnTest', 'BtnCopy', 'BtnLock', 'BtnEdit', 'BtnLog', 'BtnDelete')) { $c[$b].Tag = $Id }
     $c.BtnToggle.Add_Click({ Invoke-CardToggle ([string] $this.Tag) })
     $c.BtnRestart.Add_Click({ $id = [string] $this.Tag; Invoke-Action ("/api/profile/restart?id={0}" -f $id) '正在重启…' '已重启，正在重新连接' })
     $c.BtnTest.Add_Click({ Invoke-CardTest ([string] $this.Tag) })
-    $c.BtnLock.Add_Click({ $id = [string] $this.Tag; Invoke-Action ("/api/profile/lock?id={0}&toggle=1" -f $id) '正在更新访问限制…' '访问限制已更新' })
+    $c.BtnLock.Add_Click({ Invoke-CardLock ([string] $this.Tag) })
     $c.BtnCopy.Add_Click({ Copy-ProxyEnv ([string] $this.Tag) })
     $c.BtnEdit.Add_Click({ Start-Edit ([string] $this.Tag) })
     $c.BtnLog.Add_Click({ Toggle-Log ([string] $this.Tag) })
@@ -1026,12 +1031,37 @@ function Update-Card($c, $p) {
     $c.BtnRestart.IsEnabled = ($p.desired -eq 'running')
     $c.BtnTest.IsEnabled = -not [bool] $p.testing
     $c.BtnTest.Content = $(if ($p.testing) { '自检中…' } else { '自检' })
-    if ($p.lock) {
-        $c.BtnLock.Content = '解除限制'
-        $c.BtnLock.ToolTip = ('当前仅 {0} 可使用服务器端口 {1}，点击解除' -f $p.lockUser, $p.remotePort)
+    if ($p.locking) {
+        $c.BtnLock.Content = '处理中…'
+        $c.BtnLock.IsEnabled = $false
     } else {
-        $c.BtnLock.Content = '限本身份'
-        $c.BtnLock.ToolTip = '只允许这条隧道登录的用户使用服务器端口（服务端按 UID 限制）'
+        $c.BtnLock.IsEnabled = $true
+        if ($p.lock) {
+            $c.BtnLock.Content = '解除限制'
+            $c.BtnLock.ToolTip = ('当前仅 {0}（UID {1}）可使用服务器端口 {2}，点击解除' -f $p.lockUser, $p.lockUid, $p.remotePort)
+        } else {
+            $c.BtnLock.Content = '限本身份'
+            $c.BtnLock.ToolTip = '只允许这条隧道登录的用户使用服务器端口（服务端按 UID 限制，需要同一台服务器的 root 别名）'
+        }
+    }
+    if ($p.lock) {
+        $c.LockText.Text = ('仅 {0} 可用' -f $p.lockUser)
+        $c.LockBadge.Visibility = 'Visible'
+    } else {
+        $c.LockBadge.Visibility = 'Collapsed'
+    }
+    if ($p.lockNote -and $p.lockNote.text) {
+        if ($p.locking) {
+            $c.LockNoteText.Text = [string] $p.lockNote.text
+            $c.LockNoteText.Foreground = $BrushMuted
+        } else {
+            $mark = $(if ($p.lockNote.ok) { '✓' } else { '✗' })
+            $c.LockNoteText.Text = ('{0} {1}　{2}' -f $mark, $p.lockNote.time, $p.lockNote.text)
+            $c.LockNoteText.Foreground = $(if ($p.lockNote.ok) { $script:Levels['ok'].Fg } else { $script:Levels['error'].Fg })
+        }
+        $c.LockNoteText.Visibility = 'Visible'
+    } else {
+        $c.LockNoteText.Visibility = 'Collapsed'
     }
 
     if ($script:EditId -eq $c.Id) { $c.Root.BorderBrush = $BrushWhite }
@@ -1097,14 +1127,30 @@ function Invoke-CardTest([string] $Id) {
     if (-not $c) { return }
     $c.BtnTest.IsEnabled = $false
     $c.BtnTest.Content = '自检中…'
-    if ($p.lock) {
-        $c.BtnLock.Content = '解除限制'
-        $c.BtnLock.ToolTip = ('当前仅 {0} 可使用服务器端口 {1}，点击解除' -f $p.lockUser, $p.remotePort)
-    } else {
-        $c.BtnLock.Content = '限本身份'
-        $c.BtnLock.ToolTip = '只允许这条隧道登录的用户使用服务器端口（服务端按 UID 限制）'
-    }
     Invoke-Action ("/api/profile/test?id={0}" -f $Id) '' '自检已开始：正在登录服务器检查端口和联网（约 5-15 秒）'
+}
+
+function Invoke-CardLock([string] $Id) {
+    $c = $script:Cards[$Id]
+    if (-not $c -or -not $c.Data -or $c.Data.locking) { return }
+    $p = $c.Data
+    $enable = 0
+    if (-not $p.lock) {
+        $msg = ("开启后，服务器上只有 {0} 登录的用户能连接 127.0.0.1:{1}，其他用户（包括 root）会被拒绝；隧道断开期间其他用户也无法抢占这个端口冒充代理。`n`n" +
+            "守护进程会：`n  1. 以 {0} 登录服务器，读取 UID 和机器标识`n  2. 用 ~/.ssh/config 中同一台服务器的 root 别名安装 systemd 单元 cadv1-lock-{1} 和 iptables 规则（每 20 秒自检，开机自动恢复）`n`n" +
+            "开启后需要先「解除限制」才能修改服务器端口或删除这条隧道。继续吗？") -f $p.alias, $p.remotePort
+        $ans = 'No'
+        try {
+            $ans = [string] [System.Windows.MessageBox]::Show($window, $msg, '限本身份', [System.Windows.MessageBoxButton]::YesNo,
+                [System.Windows.MessageBoxImage]::Question, [System.Windows.MessageBoxResult]::No)
+        } catch { Write-AppLog "lock confirm failed: $($_.Exception.Message)" }
+        if ($ans -ne 'Yes') { return }
+        $enable = 1
+    }
+    $c.BtnLock.IsEnabled = $false
+    $c.BtnLock.Content = '处理中…'
+    $okText = $(if ($enable) { '正在登录服务器设置访问限制（约 5-20 秒），结果会显示在卡片上' } else { '正在登录服务器解除限制，结果会显示在卡片上' })
+    Invoke-Action ("/api/profile/lock?id={0}&enable={1}" -f $Id, $enable) '' $okText
 }
 
 function Invoke-CardDelete([string] $Id) {
@@ -1115,12 +1161,20 @@ function Invoke-CardDelete([string] $Id) {
         $script:DeleteArm = $null
         $c.BtnDelete.Content = '删除'
         $c.BtnDelete.ClearValue([System.Windows.Controls.Control]::ForegroundProperty)
-        Invoke-Action ("/api/profile/delete?id={0}" -f $Id) '正在删除…' ('已删除 ' + $c.Data.alias)
+        $path = "/api/profile/delete?id=$Id"
+        if ($c.Data.lock -or $c.Data.locking) { $path += '&force=1' }
+        Invoke-Action $path '正在删除…' ('已删除 ' + $c.Data.alias)
         return
     }
     Reset-DeleteArm
     $script:DeleteArm = @{ Id = $Id; Until = $now.AddSeconds(3) }
-    $c.BtnDelete.Content = '确认删除？'
+    if ($c.Data -and ($c.Data.lock -or $c.Data.locking)) {
+        $script:DeleteArm.Until = $now.AddSeconds(5)
+        $c.BtnDelete.Content = '仍要删除？'
+        Set-Hint ("{0} 开启了「限本身份」。建议先点「解除限制」再删除；直接删除会把 cadv1-lock-{1} 规则留在服务器上，该端口仍只允许原用户使用。" -f $c.Data.alias, $c.Data.remotePort) 'warn'
+    } else {
+        $c.BtnDelete.Content = '确认删除？'
+    }
     $c.BtnDelete.Foreground = $script:Levels['error'].Fg
 }
 
