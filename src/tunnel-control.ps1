@@ -606,6 +606,7 @@ function New-Worker($p) {
         LockAdmin      = [string] $p.lockAdmin
         LockJob        = $null
         LockNote       = $null
+        LockNoteUntil  = 0
         Job            = $null
         ErrLog         = (Join-Path $AppDir ('ssh-' + $id + '.log'))
         OutLog         = (Join-Path $AppDir ('ssh-' + $id + '.out'))
@@ -827,6 +828,10 @@ function Complete-WorkerExit($w) {
 function Update-Worker($w) {
     if ($w.Job) { Update-RemoteJob $w }
     if ($w.LockJob) { Update-LockJob $w }
+    if ($w.LockNote -and -not $w.LockJob -and $w.LockNoteUntil -gt 0 -and (Get-Mono) -ge $w.LockNoteUntil) {
+        $w.LockNote = $null
+        $w.LockNoteUntil = 0
+    }
     $now = Get-Mono
     if ($w.Proc) {
         if (Test-ProcAlive $w.Proc) {
@@ -1191,6 +1196,7 @@ function Get-LockScript([string] $Name, [hashtable] $Values) {
 
 function Set-LockNote($w, [bool] $Ok, [string] $Text, [switch] $Quiet) {
     $w.LockNote = @{ ok = $Ok; text = $Text; time = (Get-Date).ToString('HH:mm:ss') }
+    $w.LockNoteUntil = (Get-Mono) + 7
     if (-not $Quiet) {
         Add-Event ("{0}: {1}" -f $w.Alias, $Text)
         Write-PanelLog ("[{0}] lock: {1}" -f $w.Alias, $Text)
