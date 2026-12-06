@@ -5,6 +5,7 @@ panel.port
 profiles.json
 state.json
 app.ico
+app-*.ico
 *.out
 panel.token
 ssh-pids.txt

@@ -7,6 +7,7 @@
 ## 功能
 
 - **多条隧道并行**：每条隧道独立选择 SSH 别名（读取 `~/.ssh/config`，支持 `Include`）、本机端口、服务器端口，互不影响
+- **新建 SSH 配置**：在界面里填写别名、地址、用户名、端口、私钥，直接追加到 `~/.ssh/config`，写入后自动选中
 - **一键操作**：每条隧道可单独启动 / 停止 / 重启 / 自检 / 编辑 / 删除，也可「全部启动」「全部停止」
 - **复制代理命令**：一键复制 `export http_proxy=… https_proxy=…`，粘贴到服务器终端即可使用
 - **自检**：登录服务器检查端口监听，并通过隧道实际访问一次 `generate_204`，显示延迟
@@ -21,7 +22,7 @@
 - Windows 10 / 11
 - Windows PowerShell 5.1（系统自带）
 - OpenSSH 客户端（「设置 → 应用 → 可选功能」里的 OpenSSH 客户端）
-- 已配置好的 SSH 别名（`~/.ssh/config`），并且**先在终端手动 `ssh <别名>` 登录过一次**（确认主机指纹）：
+- SSH 别名（`~/.ssh/config`，也可以在应用里点「新建 SSH 配置」添加），并且**先在终端手动 `ssh <别名>` 登录过一次**（确认主机指纹）：
 
 ```sshconfig
 Host my-server
@@ -57,7 +58,7 @@ powershell -ExecutionPolicy Bypass -File .\tunnel-control.ps1 -Action Install
 
 双击桌面「隧道」：
 
-1. 选择 SSH 主机，填写 `本机端口 → 服务器端口`
+1. 选择 SSH 主机（还没有就点「新建 SSH 配置」），填写 `本机端口 → 服务器端口`
 2. 点「添加」（或在端口框里按回车），隧道立即开始连接
 3. 连接成功后点「复制代理命令」，在服务器终端粘贴执行
 4. 点「自检」可确认服务器端能否通过隧道上网
@@ -67,6 +68,35 @@ powershell -ExecutionPolicy Bypass -File .\tunnel-control.ps1 -Action Install
 ```bash
 curl -x http://127.0.0.1:10099 https://www.gstatic.com/generate_204 -w '%{http_code}\n'
 ```
+
+### 新建 SSH 配置
+
+点「新建隧道」卡片右上角的「新建 SSH 配置」，填写：
+
+| 字段 | 说明 |
+| --- | --- |
+| 别名（Host） | 必填；字母/数字/下划线开头，可含 `. _ -`，最长 64 位；已存在（含 Include 的文件）时拒绝，不会覆盖 |
+| 主机地址（HostName） | 必填；IPv4 / IPv6 / 域名 |
+| 用户名（User） | 必填 |
+| 端口（Port） | 默认 22 |
+| 私钥路径（IdentityFile） | 可选；支持 `~/`；文件不存在或填成 `.pub` 时会再确认一次 |
+
+窗口下方会实时预览将要追加的内容，例如：
+
+```sshconfig
+# Added by CAD-V1 Tunnel 2026-12-06 18:00
+Host demo
+    HostName 203.0.113.10
+    User ubuntu
+    Port 22
+    IdentityFile ~/.ssh/id_ed25519
+```
+
+- 写入前备份为 `config.bak.cadv1`；以 UTF-8（无 BOM）写入，与原内容之间空一行；写入失败会恢复原文件，不会留下半截配置
+- 所有字段都拒绝换行等控制字符，防止向配置里注入额外指令
+- 如果文件靠前的 `Host *` 等段落会覆盖新写入的值（ssh 对每个选项只取第一次出现的值），写入前会用 `ssh -G` 检测并提示
+- 可勾选「写入后打开终端连接一次」，用于首次确认主机指纹
+- 测试时可设置环境变量 `CADV1_SSH_CONFIG` 指向其他文件（注意守护进程仍读取 `~/.ssh/config`，用这类别名添加隧道会被拒绝）
 
 ### 命令行
 
@@ -110,6 +140,7 @@ powershell -ExecutionPolicy Bypass -File $ctl -Action Restart   # 重启守护�
   panel.port           # 守护进程实际端口
   panel.token          # 本次运行的访问令牌（守护进程退出时删除）
   app-settings.json    # 窗口位置/大小
+  app-<版本>.ico       # 应用图标
   ssh-<id>.log         # 每条隧道的 ssh 错误输出
   panel.log / app.log  # 守护进程 / 桌面应用日志（超过 512KB 自动轮转）
 ```

@@ -15,7 +15,6 @@ $PortFile = Join-Path $AppDir 'panel.port'
 $TokenFile = Join-Path $AppDir 'panel.token'
 $LogFile = Join-Path $AppDir 'app.log'
 $SettingsFile = Join-Path $AppDir 'app-settings.json'
-$IconFile = Join-Path $AppDir 'app.ico'
 $ScriptDir = $PSScriptRoot
 
 function Write-AppLog([string] $Message) {
@@ -61,6 +60,10 @@ $script:AutoStartTried = $false
 $script:EngineStartedAt = $null
 $script:AliasesLoaded = $false
 $script:AliasesInFlight = $false
+$script:AliasesAgain = $false
+$script:PendingSelect = $null
+$script:SshDlg = $null
+$script:NewSshResult = $null
 $script:Cards = @{}
 $script:CardOrder = $null
 $script:EditId = ''
@@ -404,6 +407,35 @@ $script:Xaml = @'
       </Style.Triggers>
     </Style>
 
+    <Style x:Key="Check" TargetType="CheckBox">
+      <Setter Property="Foreground" Value="#C8C8CE"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <StackPanel Orientation="Horizontal" Background="Transparent">
+              <Border x:Name="box" Width="16" Height="16" CornerRadius="4" BorderThickness="1" BorderBrush="#45454C" Background="#0F0F11" VerticalAlignment="Center">
+                <Path x:Name="mark" Data="M3,7.5 L6,10.5 L11.5,4.5" Stroke="#0B0B0C" StrokeThickness="2" Visibility="Collapsed"
+                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+              </Border>
+              <ContentPresenter Margin="9,0,0,0" VerticalAlignment="Center"/>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="box" Property="BorderBrush" Value="#8A8A92"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="box" Property="BorderBrush" Value="#CFCFD4"/></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="box" Property="Background" Value="#F2F2F3"/>
+                <Setter TargetName="box" Property="BorderBrush" Value="#F2F2F3"/>
+                <Setter TargetName="mark" Property="Visibility" Value="Visible"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
     <Style TargetType="ToolTip">
       <Setter Property="Background" Value="#1C1C1F"/>
       <Setter Property="Foreground" Value="#E6E6E8"/>
@@ -464,8 +496,12 @@ $script:Xaml = @'
       <StackPanel>
         <Grid>
           <TextBlock x:Name="FormTitle" Text="新建隧道" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
-          <Button x:Name="BtnReloadAliases" Content="刷新主机列表" Style="{StaticResource BtnText}" HorizontalAlignment="Right"
-                  Margin="0,-2,-8,-2" ToolTip="重新读取 ~/.ssh/config"/>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,-2,-8,-2">
+            <Button x:Name="BtnNewSshConfig" Content="新建 SSH 配置" Style="{StaticResource BtnText}"
+                    ToolTip="填写服务器信息，追加一个 Host 段到 ~/.ssh/config"/>
+            <Button x:Name="BtnReloadAliases" Content="刷新主机列表" Style="{StaticResource BtnText}" Margin="2,0,0,0"
+                    ToolTip="重新读取 ~/.ssh/config"/>
+          </StackPanel>
         </Grid>
         <Grid Margin="0,8,0,0">
           <Grid.ColumnDefinitions>
@@ -596,7 +632,7 @@ $script:CardXaml = @'
 try { $window = [Windows.Markup.XamlReader]::Parse($script:Xaml) } catch { Write-AppLog "xaml: $($_.Exception.Message)"; throw }
 
 $ui = @{}
-foreach ($n in @('SummaryText', 'BtnStartAll', 'BtnStopAll', 'Banner', 'BannerText', 'BannerButton', 'FormCard', 'FormTitle', 'BtnReloadAliases',
+foreach ($n in @('SummaryText', 'BtnStartAll', 'BtnStopAll', 'Banner', 'BannerText', 'BannerButton', 'FormCard', 'FormTitle', 'BtnNewSshConfig', 'BtnReloadAliases',
         'AliasBox', 'LocalBox', 'RemoteBox', 'BtnSave', 'BtnCancel', 'FormHint', 'ListScroll', 'ListPanel', 'EmptyState',
         'BtnToggleEvents', 'EventsBorder', 'EventBox', 'BtnOpenDir', 'DaemonDot', 'FooterText')) {
     $ui[$n] = $window.FindName($n)
@@ -826,20 +862,25 @@ function On-StatusFail($res) {
 }
 
 function Load-Aliases {
-    if ($script:AliasesInFlight) { return }
+    # 已有请求在途：等它回来后再读一次，保证能读到刚写入的配置
+    if ($script:AliasesInFlight) { $script:AliasesAgain = $true; return }
     $script:AliasesInFlight = $true
     Send-Request '/api/aliases' 'GET' 6000 {
         param($res, $data, $ctx)
         $script:AliasesInFlight = $false
+        if ($script:AliasesAgain) { $script:AliasesAgain = $false; Load-Aliases; return }
         if ($res.Ok -and $data -and $data.ok) {
             Set-Aliases @($data.aliases | Where-Object { $_ })
+        } elseif ($script:PendingSelect) {
+            # 守护进程暂时不可用：先把新别名放进本地列表，连上后会自动重新读取
+            Set-Aliases @($ui.AliasBox.ItemsSource | Where-Object { $_ }) '守护进程未连接，主机列表暂未刷新'
         } else {
             Set-Hint ('读取 SSH 主机列表失败：' + (Format-NetError $res)) 'error'
         }
     }
 }
 
-function Set-Aliases($Items) {
+function Set-Aliases($Items, [string] $MissingNote = '') {
     $items = [string[]] @($Items)
     $cur = [string] $ui.AliasBox.SelectedItem
     $ui.AliasBox.ItemsSource = $items
@@ -848,9 +889,33 @@ function Set-Aliases($Items) {
     $script:AliasesLoaded = $true
     if ($items.Count -eq 0) {
         $ui.AliasBox.Tag = '~/.ssh/config 中没有主机'
-        Set-Hint '没有在 ~/.ssh/config 中找到主机别名（Host xxx）。请先配置好 SSH 别名，再点「刷新主机列表」。' 'warn'
+        Set-Hint '没有在 ~/.ssh/config 中找到主机别名（Host xxx）。点「新建 SSH 配置」添加一台服务器，或配置好后点「刷新主机列表」。' 'warn'
     } else {
         $ui.AliasBox.Tag = '选择 SSH 主机'
+    }
+
+    # 刚通过「新建 SSH 配置」写入的别名：自动选中
+    if ($script:PendingSelect) {
+        $want = $script:PendingSelect
+        $script:PendingSelect = $null
+        $hit = @($items | Where-Object { $_ -eq $want.Alias }) | Select-Object -First 1
+        if ($hit) {
+            $ui.AliasBox.SelectedItem = $hit
+            $tail = $(if ($want.OpenTerminal) { '已打开终端进行首次连接，确认主机指纹后即可添加隧道。' } else { ('首次使用前请先在终端执行 ssh {0} 确认主机指纹。' -f $want.Alias) })
+            Set-Hint ('已写入 {0}：Host {1}　{2}' -f $want.Label, $want.Alias, $tail) 'ok'
+        } else {
+            $merged = [string[]] (@($items) + @($want.Alias) | Sort-Object -Unique)
+            $ui.AliasBox.ItemsSource = $merged
+            $ui.AliasBox.SelectedItem = $want.Alias
+            $note = $MissingNote
+            if (-not $note) {
+                if ($env:CADV1_SSH_CONFIG) { $note = '注意：CADV1_SSH_CONFIG 指向了其他文件，守护进程读取的仍是 ~/.ssh/config，用这个别名添加隧道会被拒绝' }
+                else { $note = '但守护进程暂时没读到这个别名，请稍后点「刷新主机列表」' }
+            }
+            Set-Hint ('已写入 {0}：Host {1}（{2}）' -f $want.Label, $want.Alias, $note) 'warn'
+        }
+        # 这条提示包含后续操作建议，不自动消失
+        $script:HintResetAt = $null
     }
 }
 
@@ -1184,6 +1249,618 @@ function Submit-Form {
 }
 
 # =============================================================================================
+# 新建 SSH 配置：把 Host 段追加到 ~/.ssh/config（守护进程不需要改动，刷新主机列表时就能读到）
+# =============================================================================================
+
+# 比守护进程的别名规则更严格（守护进程允许的字符集是它的超集）
+$script:NewAliasPattern = '^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$'
+
+$script:SshDialogXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="新建 SSH 配置" Width="520" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="#0B0B0C" Foreground="#F2F2F3"
+        FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI" FontSize="13"
+        UseLayoutRounding="True" SnapsToDevicePixels="True" TextOptions.TextFormattingMode="Display">
+  <!--RESOURCES-->
+  <StackPanel Margin="24,20,24,20">
+    <TextBlock Text="新建 SSH 配置" FontSize="17" FontWeight="SemiBold"/>
+    <TextBlock x:Name="PathText" FontSize="12" Foreground="#9A9AA3" Margin="0,4,0,0" TextWrapping="Wrap"/>
+
+    <Grid Margin="0,18,0,0">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="12"/>
+        <ColumnDefinition Width="110"/>
+      </Grid.ColumnDefinitions>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <TextBlock Grid.Row="0" Grid.ColumnSpan="3" Text="别名（Host）" Style="{StaticResource Caption}"/>
+      <TextBox x:Name="AliasInput" Grid.Row="1" Grid.ColumnSpan="3" Style="{StaticResource Field}" TextAlignment="Left" MaxLength="64"
+               ToolTip="字母、数字或下划线开头，可包含 . _ -，最长 64 个字符；之后在下拉框里显示的就是它"/>
+      <TextBlock Grid.Row="2" Grid.ColumnSpan="3" Text="主机地址（HostName）" Style="{StaticResource Caption}" Margin="1,12,0,6"/>
+      <TextBox x:Name="HostInput" Grid.Row="3" Grid.ColumnSpan="3" Style="{StaticResource Field}" TextAlignment="Left" MaxLength="255"
+               ToolTip="IPv4、IPv6 或域名，例如 203.0.113.10、gpu01.example.com"/>
+      <TextBlock Grid.Row="4" Text="用户名（User）" Style="{StaticResource Caption}" Margin="1,12,0,6"/>
+      <TextBlock Grid.Row="4" Grid.Column="2" Text="端口（Port）" Style="{StaticResource Caption}" Margin="1,12,0,6"/>
+      <TextBox x:Name="UserInput" Grid.Row="5" Style="{StaticResource Field}" TextAlignment="Left" MaxLength="64"/>
+      <TextBox x:Name="PortInput" Grid.Row="5" Grid.Column="2" Style="{StaticResource Field}" MaxLength="5" Text="22"/>
+      <TextBlock Grid.Row="6" Grid.ColumnSpan="3" Text="私钥路径（IdentityFile，可选）" Style="{StaticResource Caption}" Margin="1,12,0,6"/>
+      <Grid Grid.Row="7" Grid.ColumnSpan="3">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <TextBox x:Name="KeyInput" Style="{StaticResource Field}" TextAlignment="Left" MaxLength="260"
+                 ToolTip="例如 ~/.ssh/id_ed25519；留空则使用 ssh 的默认密钥"/>
+        <Button x:Name="BtnBrowse" Grid.Column="1" Content="浏览…" Style="{StaticResource Btn}" Height="34" Margin="8,0,0,0"/>
+      </Grid>
+    </Grid>
+
+    <TextBlock Text="将追加以下内容" Style="{StaticResource Caption}" Margin="1,16,0,6"/>
+    <Border Background="#141416" BorderBrush="#26262A" BorderThickness="1" CornerRadius="8">
+      <TextBox x:Name="Preview" Style="{StaticResource LogBox}" Height="124" Focusable="False"/>
+    </Border>
+
+    <CheckBox x:Name="OpenTerminal" Style="{StaticResource Check}" Margin="1,14,0,0"
+              Content="写入后打开终端连接一次（新服务器需先确认主机指纹）"/>
+    <TextBlock x:Name="ErrorText" Foreground="#FF9A9A" FontSize="12.5" TextWrapping="Wrap" Margin="1,12,0,0" Visibility="Collapsed"/>
+
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+      <Button x:Name="BtnDlgCancel" Content="取消" Style="{StaticResource Btn}" IsCancel="True" Height="34" MinWidth="80"/>
+      <Button x:Name="BtnDlgSave" Content="写入配置" Style="{StaticResource BtnPrimary}" IsDefault="True" Height="34" MinWidth="100" Margin="8,0,0,0"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+
+function Get-SshConfigPath {
+    if ($env:CADV1_SSH_CONFIG) { return [string] $env:CADV1_SSH_CONFIG }
+    return (Join-Path $env:USERPROFILE '.ssh\config')
+}
+
+function Get-SshConfigLabel([string] $Path) {
+    if ($env:CADV1_SSH_CONFIG) { return $Path }
+    return '~/.ssh/config'
+}
+
+function Find-SshExe {
+    try {
+        $cmd = Get-Command ssh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { return [string] $cmd.Source }
+    } catch { }
+    $sys = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
+    if (Test-Path -LiteralPath $sys) { return $sys }
+    return ''
+}
+
+function Test-HasControlChar([string] $Text) {
+    # 换行、回车、制表符等：写进配置会变成新的一行指令，一律拒绝
+    return ($Text -match '[\x00-\x1F\x7F]')
+}
+
+function Get-SshConfigHostNames([string] $Text, [string] $BaseDir, [int] $Depth = 0) {
+    # 收集配置里出现过的 Host 名（含 Include 的文件），用于重名检查
+    $names = New-Object System.Collections.ArrayList
+    foreach ($line in ($Text -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -match '^Host(?:\s+|\s*=\s*)(.+)$') {
+            foreach ($tok in ($Matches[1] -split '\s+')) {
+                if ($tok.StartsWith('#')) { break }
+                $tok = $tok.Trim('"')
+                if ($tok -and -not $tok.StartsWith('!')) { [void]$names.Add($tok) }
+            }
+        } elseif ($Depth -lt 4 -and $BaseDir -and $t -match '^Include(?:\s+|\s*=\s*)(.+)$') {
+            foreach ($pat in ($Matches[1] -split '\s+')) {
+                try {
+                    $p = $pat.Trim('"')
+                    if (-not $p -or $p.StartsWith('#')) { break }
+                    if ($p.StartsWith('~')) { $p = $env:USERPROFILE + '\' + $p.Substring(1).TrimStart('/', '\') }
+                    elseif (-not [System.IO.Path]::IsPathRooted($p)) { $p = Join-Path $BaseDir $p }
+                    foreach ($f in @(Get-ChildItem -Path $p -File -ErrorAction SilentlyContinue)) {
+                        $sub = [System.IO.File]::ReadAllText($f.FullName)
+                        foreach ($n in @(Get-SshConfigHostNames $sub $BaseDir ($Depth + 1))) { [void]$names.Add($n) }
+                    }
+                } catch { }
+            }
+        }
+    }
+    return $names.ToArray()
+}
+
+function Test-NewHostName([string] $Raw) {
+    if (Test-HasControlChar $Raw) { return @{ Error = '主机地址不能包含换行、制表符等控制字符。' } }
+    $v = ([string] $Raw).Trim()
+    if (-not $v) { return @{ Error = '请填写主机地址（IP 或域名）。' } }
+    if ($v -match '\s') { return @{ Error = '主机地址不能包含空格。' } }
+    if ($v.Length -ge 2 -and $v.StartsWith('[') -and $v.EndsWith(']')) { $v = $v.Substring(1, $v.Length - 2) }
+    if ($v.StartsWith('-')) { return @{ Error = '主机地址不能以 - 开头。' } }
+    if ($v.Contains('%')) { return @{ Error = '主机地址不能包含 %（暂不支持带网卡后缀的 IPv6 地址）。' } }
+    if ($v.Contains(':')) {
+        $ip = $null
+        if ([System.Net.IPAddress]::TryParse($v, [ref] $ip) -and $ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { return @{ Value = $v } }
+        return @{ Error = ('{0} 不是有效的 IPv6 地址。' -f $v) }
+    }
+    if ($v -match '^[0-9.]+$') {
+        # 不允许前导 0：系统解析时 010 会被当成八进制，实际连到别的地址
+        $octet = '(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
+        if ($v -match ('^{0}\.{0}\.{0}\.{0}$' -f $octet)) { return @{ Value = $v } }
+        return @{ Error = ('{0} 不是有效的 IPv4 地址（每段 0-255，且不能有前导 0）。' -f $v) }
+    }
+    $label = '[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?'
+    if ($v.Length -le 253 -and $v -match ('^{0}(?:\.{0})*\.?$' -f $label)) { return @{ Value = $v } }
+    return @{ Error = '主机地址只能是 IPv4、IPv6 或域名（字母、数字、- 和 .）。' }
+}
+
+function Test-NewUser([string] $Raw) {
+    if (Test-HasControlChar $Raw) { return @{ Error = '用户名不能包含换行、制表符等控制字符。' } }
+    $v = ([string] $Raw).Trim()
+    if (-not $v) { return @{ Error = '请填写登录用户名。' } }
+    if ($v -match '\s') { return @{ Error = '用户名不能包含空格。' } }
+    if ($v.StartsWith('-')) { return @{ Error = '用户名不能以 - 开头。' } }
+    # 引号会改变 ssh 的参数解析，# 会被当作注释，% 会被当作变量展开
+    if ($v -match '["''#%]') { return @{ Error = '用户名不能包含引号、# 或 %。' } }
+    return @{ Value = $v }
+}
+
+function Test-NewPort([string] $Raw) {
+    if (Test-HasControlChar $Raw) { return @{ Error = '端口不能包含换行等控制字符。' } }
+    $v = ([string] $Raw).Trim()
+    if (-not $v) { return @{ Value = 22 } }
+    if ($v -notmatch '^\d{1,5}$') { return @{ Error = '端口必须是 1-65535 之间的数字。' } }
+    $n = [int] $v
+    if ($n -lt 1 -or $n -gt 65535) { return @{ Error = '端口必须是 1-65535 之间的数字。' } }
+    return @{ Value = $n }
+}
+
+function Test-NewIdentity([string] $Raw) {
+    # 返回 Value：写进配置的形式（~/ 开头、正斜杠、必要时加引号）；FullPath：本机实际路径（用于检查文件是否存在）
+    if (Test-HasControlChar $Raw) { return @{ Error = '私钥路径不能包含换行等控制字符。' } }
+    $v = ([string] $Raw).Trim()
+    if ($v.Length -ge 2 -and $v.StartsWith('"') -and $v.EndsWith('"')) { $v = $v.Substring(1, $v.Length - 2).Trim() }
+    if (-not $v) { return @{ Value = ''; FullPath = '' } }
+    if ($v.Contains('"')) { return @{ Error = '私钥路径不能包含双引号。' } }
+    $full = ''
+    $cfg = ''
+    if ($v.StartsWith('~')) {
+        $rest = $v.Substring(1)
+        if (-not ($rest.StartsWith('/') -or $rest.StartsWith('\')) -or $rest.Length -lt 2) {
+            return @{ Error = '私钥路径只支持 ~/ 开头的写法（例如 ~/.ssh/id_ed25519）。' }
+        }
+        $full = $env:USERPROFILE + ($rest -replace '/', '\')
+        $cfg = '~' + ($rest -replace '\\', '/')
+    } elseif ($v -match '^[A-Za-z]:[\\/]' -or $v.StartsWith('\\')) {
+        $full = $v -replace '/', '\'
+        $cfg = $v -replace '\\', '/'
+        # 位于用户目录下时写成 ~/ 形式：便于阅读，换电脑或改用户名也不受影响
+        $profileDir = $env:USERPROFILE.TrimEnd('\') + '\'
+        if ($full.StartsWith($profileDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $cfg = '~/' + ($full.Substring($profileDir.Length) -replace '\\', '/')
+        }
+    } else {
+        return @{ Error = '私钥路径请填写绝对路径（如 C:\keys\id_ed25519），或以 ~/ 开头的路径。' }
+    }
+    # ssh 会把 % 当作变量展开；含空格或 # 时整体加引号
+    $cfg = $cfg.Replace('%', '%%')
+    if ($cfg -match '[\s#]') { $cfg = '"' + $cfg + '"' }
+    return @{ Value = $cfg; FullPath = $full }
+}
+
+function New-SshHostBlock($Fields, [string] $NewLine) {
+    $lines = @(
+        ('# Added by CAD-V1 Tunnel {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm')),
+        ('Host {0}' -f $Fields.Alias),
+        ('    HostName {0}' -f $Fields.HostName),
+        ('    User {0}' -f $Fields.User),
+        ('    Port {0}' -f $Fields.Port)
+    )
+    if ($Fields.Identity) { $lines += ('    IdentityFile {0}' -f $Fields.Identity) }
+    return (($lines -join $NewLine) + $NewLine)
+}
+
+function Get-NewSshFields($d) {
+    $aliasRaw = [string] $d.AliasInput.Text
+    if (Test-HasControlChar $aliasRaw) { return @{ Error = '别名不能包含换行等控制字符。'; Focus = $d.AliasInput } }
+    $alias = $aliasRaw.Trim()
+    if (-not $alias) { return @{ Error = '请填写别名（Host）。'; Focus = $d.AliasInput } }
+    if ($alias -notmatch $script:NewAliasPattern) {
+        return @{ Error = '别名只能以字母、数字或下划线开头，后面可包含字母、数字和 . _ -，最长 64 个字符。'; Focus = $d.AliasInput }
+    }
+    $h = Test-NewHostName ([string] $d.HostInput.Text)
+    if ($h.Error) { return @{ Error = $h.Error; Focus = $d.HostInput } }
+    $u = Test-NewUser ([string] $d.UserInput.Text)
+    if ($u.Error) { return @{ Error = $u.Error; Focus = $d.UserInput } }
+    $p = Test-NewPort ([string] $d.PortInput.Text)
+    if ($p.Error) { return @{ Error = $p.Error; Focus = $d.PortInput } }
+    $k = Test-NewIdentity ([string] $d.KeyInput.Text)
+    if ($k.Error) { return @{ Error = $k.Error; Focus = $d.KeyInput } }
+    return @{ Fields = @{ Alias = $alias; HostName = $h.Value; User = $u.Value; Port = [int] $p.Value; Identity = $k.Value; IdentityFull = $k.FullPath } }
+}
+
+function Read-SshConfigSnapshot([string] $Path) {
+    $snap = @{ Path = $Path; Exists = $false; IsLink = $false; Bytes = [byte[]] @(); Text = ''; NewLine = "`r`n" }
+    if (Test-Path -LiteralPath $Path -PathType Container) { throw ('{0} 是一个文件夹，不是配置文件。' -f $Path) }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $snap }
+    $item = Get-Item -LiteralPath $Path -Force
+    $snap.Exists = $true
+    $snap.IsLink = [bool] ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+    $snap.Bytes = [System.IO.File]::ReadAllBytes($Path)
+    $b = $snap.Bytes
+    # PowerShell 5.1 的 > 重定向会写出 UTF-16 文件，ssh 读不了；往里追加 UTF-8 只会让它彻底损坏
+    if ($b.Length -ge 2 -and (($b[0] -eq 0xFF -and $b[1] -eq 0xFE) -or ($b[0] -eq 0xFE -and $b[1] -eq 0xFF))) {
+        throw ('{0} 是 UTF-16 编码，ssh 无法读取这种文件。请先用记事本「另存为」UTF-8 编码后再试。' -f $Path)
+    }
+    $snap.Text = (New-Object System.Text.UTF8Encoding($false)).GetString($b)
+    if ($snap.Text.Contains("`r`n")) { $snap.NewLine = "`r`n" } elseif ($snap.Text.Contains("`n")) { $snap.NewLine = "`n" }
+    return $snap
+}
+
+function Get-AppendSeparator($Snap) {
+    # 与已有内容之间恰好留一个空行
+    $b = $Snap.Bytes
+    $n = $b.Length
+    if ($n -eq 0) { return '' }
+    if ($b[$n - 1] -ne 10) { return ($Snap.NewLine + $Snap.NewLine) }
+    if ($n -ge 2 -and $b[$n - 2] -eq 10) { return '' }
+    if ($n -ge 3 -and $b[$n - 2] -eq 13 -and $b[$n - 3] -eq 10) { return '' }
+    return $Snap.NewLine
+}
+
+function Invoke-SshResolve([string] $SshExe, [string] $ConfigFile, [string] $Alias) {
+    # 用 ssh -G 解析配置（不会发起连接），返回最终生效的 hostname / user / port
+    $r = @{ Ok = $false; Values = @{}; Error = '' }
+    $p = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $SshExe
+        $psi.Arguments = ('-G -F "{0}" {1}' -f $ConfigFile, $Alias)
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(5000)) {
+            try { $p.Kill() } catch { }
+            $r.Error = 'ssh -G 超时'
+            return $r
+        }
+        $out = ''
+        $err = ''
+        if ($outTask.Wait(2000)) { $out = $outTask.Result }
+        if ($errTask.Wait(2000)) { $err = $errTask.Result }
+        foreach ($line in ($out -split "`r?`n")) {
+            if ($line -match '^(hostname|user|port)\s+(.+)$') { $r.Values[$Matches[1]] = $Matches[2].Trim() }
+        }
+        if ($p.ExitCode -ne 0 -or -not $r.Values['hostname']) {
+            $r.Error = $err.Trim()
+            if (-not $r.Error) { $r.Error = ('ssh -G 退出码 {0}' -f $p.ExitCode) }
+            return $r
+        }
+        $r.Ok = $true
+    } catch {
+        $r.Error = $_.Exception.Message
+    } finally {
+        if ($p) { $p.Dispose() }
+    }
+    return $r
+}
+
+function Test-SshOverride($Snap, [byte[]] $All, $Fields) {
+    # ssh 对每个选项只采用「第一次出现」的值：文件靠前的 Host * / 通配符段会悄悄覆盖追加在末尾的设置。
+    # 写入前用一份临时副本让 ssh -G 实际解析一遍，有偏差就提醒用户。
+    if (-not $Snap.Exists) { return '' }
+    $ssh = Find-SshExe
+    if (-not $ssh) { return '' }
+    $check = $Snap.Path + '.cadv1-check'
+    $r = $null
+    try {
+        [System.IO.File]::WriteAllBytes($check, $All)
+        $r = Invoke-SshResolve $ssh $check $Fields.Alias
+    } catch {
+        return ''
+    } finally {
+        Remove-Item -LiteralPath $check -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $r.Ok) {
+        # 临时文件权限检查失败不代表真实配置有问题，跳过
+        if ($r.Error -match 'Bad owner or permissions') { return '' }
+        $msg = $r.Error.Replace($check, $Snap.Path)
+        return ("ssh 解析加入新段落后的配置时报错：`n{0}`n`n这通常是已有配置里的问题，用它的隧道也可能连不上。" -f $msg)
+    }
+    $diff = @()
+    $v = $r.Values
+    if ($v['hostname'] -ne $Fields.HostName) { $diff += ('HostName 实际为 {0}（填写的是 {1}）' -f $v['hostname'], $Fields.HostName) }
+    if ($v['user'] -and $v['user'] -ne $Fields.User) { $diff += ('User 实际为 {0}（填写的是 {1}）' -f $v['user'], $Fields.User) }
+    if ($v['port'] -and $v['port'] -ne [string] $Fields.Port) { $diff += ('Port 实际为 {0}（填写的是 {1}）' -f $v['port'], $Fields.Port) }
+    if ($diff.Count -eq 0) { return '' }
+    return ("配置文件中更靠前的段落会覆盖新写入的值（ssh 对每个选项只采用第一次出现的值）：`n    " + ($diff -join "`n    ") +
+        "`n`n常见原因是文件开头的 Host * 或通配符段。可以写入后手动把新段落移到这些段落之前。")
+}
+
+function Add-BytesWithRollback([string] $Path, [long] $ExpectedLength, [byte[]] $Payload) {
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
+    try {
+        if ($fs.Length -ne $ExpectedLength) { throw '配置文件在填写期间被其他程序修改了，请关闭窗口后重试。' }
+        [void]$fs.Seek(0, [System.IO.SeekOrigin]::End)
+        try {
+            $fs.Write($Payload, 0, $Payload.Length)
+            $fs.Flush($true)
+        } catch {
+            try { $fs.SetLength($ExpectedLength); $fs.Flush($true) } catch { }
+            throw
+        }
+    } finally {
+        $fs.Dispose()
+    }
+}
+
+function Write-SshConfigBytes($Snap, [byte[]] $All, [byte[]] $Payload) {
+    # 保证要么完整写入，要么保持原样：不会留下半截配置
+    $path = $Snap.Path
+    $bak = $path + '.bak.cadv1'
+    $tmp = $path + '.cadv1.tmp'
+    $origB64 = [Convert]::ToBase64String($Snap.Bytes)
+    $dir = Split-Path -Parent $path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+
+    if (-not $Snap.Exists) {
+        if (Test-Path -LiteralPath $path) { throw '配置文件在填写期间被其他程序创建了，请关闭窗口后重试。' }
+        try {
+            [System.IO.File]::WriteAllBytes($tmp, $All)
+            [System.IO.File]::Move($tmp, $path)
+        } finally {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        if ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path)) -ne $origB64) {
+            throw '配置文件在填写期间被其他程序修改了，请关闭窗口后重试。'
+        }
+        Copy-Item -LiteralPath $path -Destination $bak -Force
+        $done = $false
+        if (-not $Snap.IsLink) {
+            # 先写临时文件再整体替换：File.Replace 会保留原文件的权限（OpenSSH 会检查配置文件权限）
+            try {
+                [System.IO.File]::WriteAllBytes($tmp, $All)
+                [System.IO.File]::Replace($tmp, $path, $null)
+                $done = $true
+            } catch {
+                Write-AppLog "ssh config replace failed, fallback to append: $($_.Exception.Message)"
+                if (-not (Test-Path -LiteralPath $path)) { Copy-Item -LiteralPath $bak -Destination $path -Force }
+            } finally {
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not $done) {
+            # 符号链接（dotfiles 仓库）或替换失败：直接追加，失败时截断回原长度
+            if ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path)) -ne $origB64) {
+                throw ('无法安全写入，原配置已备份为 {0}。' -f $bak)
+            }
+            Add-BytesWithRollback $path $Snap.Bytes.Length $Payload
+        }
+    }
+
+    # 回读校验：内容不一致就恢复原样
+    $final = ''
+    try { $final = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($path)) } catch { }
+    if ($final -ne [Convert]::ToBase64String($All)) {
+        if ($Snap.Exists) { Copy-Item -LiteralPath $bak -Destination $path -Force }
+        else { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+        throw '写入后校验内容不一致，已恢复为原来的配置。'
+    }
+}
+
+function Show-DialogError($d, [string] $Message, $Focus) {
+    $d.ErrorText.Text = $Message
+    $d.ErrorText.Visibility = 'Visible'
+    if ($Focus) {
+        [void]$Focus.Focus()
+        $Focus.SelectAll()
+    }
+}
+
+function Show-DialogMessage([System.Windows.Window] $Owner, [string] $Text, [string] $Button = 'OK', [string] $Icon = 'Warning', [string] $Default = 'None') {
+    try {
+        $b = [System.Windows.MessageBoxButton] $Button
+        $i = [System.Windows.MessageBoxImage] $Icon
+        $r = [System.Windows.MessageBoxResult] $Default
+        if ($Owner) { return [string] [System.Windows.MessageBox]::Show($Owner, $Text, '新建 SSH 配置', $b, $i, $r) }
+        return [string] [System.Windows.MessageBox]::Show($Text, '新建 SSH 配置', $b, $i, $r)
+    } catch {
+        Write-AppLog "messagebox failed: $($_.Exception.Message)"
+        return 'No'
+    }
+}
+
+function Update-NewSshPreview {
+    $d = $script:SshDlg
+    if (-not $d) { return }
+    try {
+        $d.ErrorText.Visibility = 'Collapsed'
+        # 预览中把控制字符显示成 ⏎，让粘贴进来的换行一眼可见
+        $show = { param($t, $placeholder) $x = (([string] $t) -replace '[\x00-\x1F\x7F]', '⏎').Trim(); if ($x) { $x } else { $placeholder } }
+        $port = Test-NewPort ([string] $d.PortInput.Text)
+        $key = Test-NewIdentity ([string] $d.KeyInput.Text)
+        $f = @{
+            Alias    = (& $show $d.AliasInput.Text '<别名>')
+            HostName = (& $show $d.HostInput.Text '<主机地址>')
+            User     = (& $show $d.UserInput.Text '<用户名>')
+            Port     = $(if ($port.Error) { & $show $d.PortInput.Text '22' } else { $port.Value })
+            Identity = $(if ($key.Error) { & $show $d.KeyInput.Text '' } else { $key.Value })
+        }
+        $d.Preview.Text = (New-SshHostBlock $f "`r`n").TrimEnd()
+    } catch { }
+}
+
+function Invoke-NewSshSave($d, $Dialog) {
+    $d.ErrorText.Visibility = 'Collapsed'
+    $r = Get-NewSshFields $d
+    if ($r.Error) { Show-DialogError $d $r.Error $r.Focus; return }
+    $f = $r.Fields
+    $path = Get-SshConfigPath
+
+    try {
+        $snap = Read-SshConfigSnapshot $path
+    } catch {
+        [void](Show-DialogMessage $Dialog ("无法读取 {0}：`n{1}`n`n配置文件没有被修改。" -f $path, $_.Exception.Message) 'OK' 'Error')
+        return
+    }
+
+    # 重名：守护进程读到的列表（含 Include、系统级配置）+ 目标文件本身（含 Include），一律不覆盖
+    $known = @($ui.AliasBox.ItemsSource | Where-Object { $_ })
+    $inFile = @(Get-SshConfigHostNames $snap.Text (Split-Path -Parent $path))
+    if (($known -contains $f.Alias) -or ($inFile -contains $f.Alias)) {
+        Show-DialogError $d ('别名 {0} 已经存在，请换一个名字（不会覆盖已有配置）。' -f $f.Alias) $d.AliasInput
+        return
+    }
+
+    if ($f.Identity) {
+        if (-not (Test-Path -LiteralPath $f.IdentityFull -PathType Leaf)) {
+            $a = Show-DialogMessage $Dialog ("私钥文件不存在：`n{0}`n`n仍然写入配置吗？（之后再把私钥放到这个位置也可以）" -f $f.IdentityFull) 'YesNo' 'Warning' 'No'
+            if ($a -ne 'Yes') { [void]$d.KeyInput.Focus(); return }
+        } elseif ($f.IdentityFull -match '\.pub$') {
+            $a = Show-DialogMessage $Dialog ("这看起来是公钥文件（.pub）：`n{0}`n`nIdentityFile 应该填写私钥（通常是同名但不带 .pub 的文件）。仍然写入吗？" -f $f.IdentityFull) 'YesNo' 'Warning' 'No'
+            if ($a -ne 'Yes') { [void]$d.KeyInput.Focus(); return }
+        }
+    }
+
+    $block = New-SshHostBlock $f $snap.NewLine
+    # 防御性检查：块内行数必须与字段数一致，任何意外的换行都说明有注入，直接中止
+    $expectLines = $(if ($f.Identity) { 6 } else { 5 })
+    if (@($block.TrimEnd() -split "`r?`n").Count -ne $expectLines -or $block -match '[\x00-\x09\x0B\x0C\x0E-\x1F\x7F]') {
+        [void](Show-DialogMessage $Dialog '生成的配置内容异常（包含意外的换行或控制字符），已中止，配置文件没有被修改。' 'OK' 'Error')
+        return
+    }
+    $payload = (New-Object System.Text.UTF8Encoding($false)).GetBytes((Get-AppendSeparator $snap) + $block)
+    $all = New-Object byte[] ($snap.Bytes.Length + $payload.Length)
+    [Array]::Copy($snap.Bytes, 0, $all, 0, $snap.Bytes.Length)
+    [Array]::Copy($payload, 0, $all, $snap.Bytes.Length, $payload.Length)
+
+    $Dialog.Cursor = [System.Windows.Input.Cursors]::Wait
+    $warn = ''
+    try { $warn = Test-SshOverride $snap $all $f } catch { $warn = '' } finally { $Dialog.Cursor = $null }
+    if ($warn) {
+        $a = Show-DialogMessage $Dialog ($warn + "`n`n仍要写入吗？") 'YesNo' 'Warning' 'No'
+        if ($a -ne 'Yes') { return }
+    }
+
+    try {
+        Write-SshConfigBytes $snap $all $payload
+    } catch {
+        Write-AppLog "write ssh config failed: $($_.Exception.Message)"
+        [void](Show-DialogMessage $Dialog ("写入 {0} 失败：`n{1}" -f $path, $_.Exception.Message) 'OK' 'Error')
+        return
+    }
+
+    Write-AppLog ("ssh config: appended Host {0} to {1}" -f $f.Alias, $path)
+    $script:NewSshResult = @{ Alias = $f.Alias; Path = $path; OpenTerminal = [bool] $d.OpenTerminal.IsChecked }
+    $Dialog.DialogResult = $true
+}
+
+function Open-SshTerminal([string] $Alias, [string] $ConfigPath) {
+    if ($Alias -notmatch $script:NewAliasPattern) { return }
+    $ssh = Find-SshExe
+    if (-not $ssh) { Set-Hint '找不到 ssh.exe，无法打开终端进行首次连接。' 'error'; return }
+    $cmd = ("Write-Host '首次连接 {0}：如提示确认主机指纹，请核对后输入 yes。登录成功后输入 exit 关闭窗口。'; & '{1}'" -f $Alias, $ssh.Replace("'", "''"))
+    if ($env:CADV1_SSH_CONFIG) { $cmd += (" -F '{0}'" -f $ConfigPath.Replace("'", "''")) }
+    $cmd += (' ' + $Alias)
+    try {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoExit -NoProfile -Command ' + $cmd)
+    } catch {
+        Set-Hint ('无法打开终端：' + $_.Exception.Message) 'error'
+    }
+}
+
+function Show-NewSshConfigDialog {
+    $dlg = $null
+    try {
+        # 复用主窗口的样式资源，保证深色风格一致
+        $start = $script:Xaml.IndexOf('<Window.Resources>')
+        $endTag = '</Window.Resources>'
+        $end = $script:Xaml.IndexOf($endTag)
+        $resources = $script:Xaml.Substring($start, $end - $start + $endTag.Length)
+        $dlg = [Windows.Markup.XamlReader]::Parse($script:SshDialogXaml.Replace('<!--RESOURCES-->', $resources))
+    } catch {
+        Write-AppLog "ssh dialog xaml: $($_.Exception.Message)"
+        [void](Show-DialogMessage $window ('无法打开「新建 SSH 配置」窗口：' + $_.Exception.Message) 'OK' 'Error')
+        return
+    }
+
+    $d = @{}
+    foreach ($n in @('PathText', 'AliasInput', 'HostInput', 'UserInput', 'PortInput', 'KeyInput', 'BtnBrowse', 'Preview',
+            'OpenTerminal', 'ErrorText', 'BtnDlgCancel', 'BtnDlgSave')) {
+        $d[$n] = $dlg.FindName($n)
+    }
+    $script:SshDlg = $d
+    $script:NewSshResult = $null
+
+    try {
+        $dlg.Owner = $window
+        if ($window.Icon) { $dlg.Icon = $window.Icon }
+        $path = Get-SshConfigPath
+        $d.PathText.Text = $(if (Test-Path -LiteralPath $path) { '将追加到 ' + $path } else { '将新建 ' + $path })
+
+        foreach ($tb in @($d.AliasInput, $d.HostInput, $d.UserInput, $d.PortInput, $d.KeyInput)) {
+            $tb.Add_TextChanged({ Update-NewSshPreview })
+        }
+        $d.PortInput.Add_PreviewTextInput({ param($s, $e) if ($e.Text -notmatch '^[0-9]+$') { $e.Handled = $true } })
+        $d.BtnBrowse.Add_Click({
+            try {
+                $ofd = New-Object Microsoft.Win32.OpenFileDialog
+                $ofd.Title = '选择私钥文件'
+                $ofd.Filter = '所有文件 (*.*)|*.*'
+                $sshDir = Join-Path $env:USERPROFILE '.ssh'
+                if (Test-Path -LiteralPath $sshDir) { $ofd.InitialDirectory = $sshDir }
+                if ($ofd.ShowDialog([System.Windows.Window]::GetWindow($this))) { $script:SshDlg.KeyInput.Text = $ofd.FileName }
+            } catch { Write-AppLog "browse key failed: $($_.Exception.Message)" }
+        })
+        $d.BtnDlgSave.Add_Click({
+            try { Invoke-NewSshSave $script:SshDlg ([System.Windows.Window]::GetWindow($this)) }
+            catch {
+                Write-AppLog "ssh dialog save error: $($_.Exception.ToString())"
+                [void](Show-DialogMessage ([System.Windows.Window]::GetWindow($this)) ('保存失败：' + $_.Exception.Message) 'OK' 'Error')
+            }
+        })
+        $dlg.Add_SourceInitialized({ Set-DarkTitleBar $this })
+        $dlg.Add_Loaded({ [void]$script:SshDlg.AliasInput.Focus() })
+
+        Update-NewSshPreview
+        $ok = $dlg.ShowDialog()
+    } catch {
+        Write-AppLog "ssh dialog error: $($_.Exception.ToString())"
+        $ok = $false
+    } finally {
+        $script:SshDlg = $null
+    }
+
+    # 取消或关闭窗口：什么都不做
+    if ($ok -and $script:NewSshResult) {
+        $res = $script:NewSshResult
+        $script:NewSshResult = $null
+        Complete-NewSshConfig $res
+    }
+}
+
+function Complete-NewSshConfig($Result) {
+    $label = Get-SshConfigLabel $Result.Path
+    $script:PendingSelect = @{ Alias = $Result.Alias; Label = $label; OpenTerminal = $Result.OpenTerminal }
+    Set-Hint ('已写入 {0}：Host {1}' -f $label, $Result.Alias) 'ok'
+    $script:HintResetAt = $null
+    Load-Aliases
+    if ($Result.OpenTerminal) { Open-SshTerminal $Result.Alias $Result.Path }
+}
+
+# =============================================================================================
 # 窗口设置
 # =============================================================================================
 
@@ -1229,6 +1906,7 @@ function Set-EventsOpen([bool] $Open) {
 $ui.BtnSave.Add_Click({ Submit-Form })
 $ui.BtnCancel.Add_Click({ Reset-Form })
 $ui.BtnReloadAliases.Add_Click({ Load-Aliases; Set-Hint '已重新读取 ~/.ssh/config' 'ok' })
+$ui.BtnNewSshConfig.Add_Click({ Show-NewSshConfigDialog })
 $ui.BtnStartAll.Add_Click({ Invoke-Action '/api/startall' '正在启动全部隧道…' '已启动全部隧道' })
 $ui.BtnStopAll.Add_Click({ Invoke-Action '/api/stopall' '正在停止全部隧道…' '已停止全部隧道（守护进程仍在后台运行）' })
 $ui.BtnToggleEvents.Add_Click({ Set-EventsOpen (-not $script:EventsOpen) })
@@ -1253,9 +1931,9 @@ $window.Add_PreviewKeyDown({
     }
 })
 
-$window.Add_SourceInitialized({
+function Set-DarkTitleBar($Win) {
     try {
-        $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
+        $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($Win)).Handle
         $on = 1
         # Windows 10 20H1+ / 11：深色标题栏（旧版本使用属性 19）
         if ([CadV1.Native]::DwmSetWindowAttribute($hwnd, 20, [ref] $on, 4) -ne 0) { [void][CadV1.Native]::DwmSetWindowAttribute($hwnd, 19, [ref] $on, 4) }
@@ -1263,10 +1941,24 @@ $window.Add_SourceInitialized({
         $caption = 0x000C0B0B
         [void][CadV1.Native]::DwmSetWindowAttribute($hwnd, 35, [ref] $caption, 4)
     } catch { }
-})
+}
 
+$window.Add_SourceInitialized({ Set-DarkTitleBar $window })
+
+# 安装程序会写入带版本号的 app-<版本>.ico（避免图标缓存）；取最新的一个，兼容旧版的 app.ico
+function Find-AppIcon {
+    try {
+        $versioned = @(Get-ChildItem -LiteralPath $AppDir -Filter 'app-*.ico' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)
+        if ($versioned.Count -gt 0) { return $versioned[0].FullName }
+    } catch { }
+    $legacy = Join-Path $AppDir 'app.ico'
+    if (Test-Path -LiteralPath $legacy) { return $legacy }
+    return ''
+}
+
+$IconFile = Find-AppIcon
 try {
-    if (Test-Path -LiteralPath $IconFile) { $window.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create((New-Object System.Uri($IconFile))) }
+    if ($IconFile -and (Test-Path -LiteralPath $IconFile)) { $window.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create((New-Object System.Uri($IconFile))) }
 } catch { }
 
 $window.Dispatcher.Add_UnhandledException({
