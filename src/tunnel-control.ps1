@@ -1626,16 +1626,25 @@ function Write-AppIcon([string] $Path) {
 }
 
 function Get-ShortcutPaths {
+    $programs = Join-Path ([Environment]::GetFolderPath('Programs')) 'CAD-V1'
     return @(
         (Join-Path ([Environment]::GetFolderPath('Desktop')) $ShortcutName),
-        (Join-Path ([Environment]::GetFolderPath('Programs')) $ShortcutName)
+        (Join-Path $programs $ShortcutName)
     )
 }
 
 function Remove-Shortcuts {
     $desktop = [Environment]::GetFolderPath('Desktop')
-    $paths = @(Get-ShortcutPaths) + @($OldShortcutNames | ForEach-Object { Join-Path $desktop $_ })
+    $programsRoot = [Environment]::GetFolderPath('Programs')
+    $paths = @(Get-ShortcutPaths)
+    $paths += @($OldShortcutNames | ForEach-Object { Join-Path $desktop $_ })
+    $paths += @($OldShortcutNames | ForEach-Object { Join-Path $programsRoot $_ })
+    $paths += @((Join-Path $programsRoot $ShortcutName))
     foreach ($p in $paths) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }
+    $programsDir = Join-Path $programsRoot 'CAD-V1'
+    if ((Test-Path -LiteralPath $programsDir) -and -not (Get-ChildItem -LiteralPath $programsDir -Force -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $programsDir -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Install-Panel {
@@ -1690,6 +1699,8 @@ function Install-Panel {
     Write-Output '[4/5] 创建桌面和开始菜单快捷方式'
     Remove-Shortcuts
     $shell = New-Object -ComObject WScript.Shell
+    $programsDir = Join-Path ([Environment]::GetFolderPath('Programs')) 'CAD-V1'
+    if (-not (Test-Path -LiteralPath $programsDir)) { New-Item -ItemType Directory -Path $programsDir -Force | Out-Null }
     foreach ($path in (Get-ShortcutPaths)) {
         try {
             $lnk = $shell.CreateShortcut($path)
