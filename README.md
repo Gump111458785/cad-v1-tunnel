@@ -1,4 +1,4 @@
-# CAD-V1 Tunnel
+﻿# CAD-V1 Tunnel
 
 一个跑在 Windows 上的 **多 SSH 反向隧道管理器**：把本机代理（如 Clash 的 `127.0.0.1:7890`）安全地映射到远程 Linux 服务器，让服务器也能走你本机的网络。深色极简的 WPF 桌面应用，没有网页界面，也没有常驻控制台窗口。
 
@@ -174,3 +174,11 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\CadV1Tunnel\tunnel-c
 ## License
 
 MIT
+
+## 按身份限制代理使用
+
+每条隧道卡片上有「限本身份」按钮：开启后，服务器上只有**这条隧道所用 SSH 身份**（按 UID）能连接该代理端口，其他本机用户会被拒绝。
+
+- 实现方式：通过同服务器的 root 别名（如 `cad-3-5090`）安装 systemd 单元 `cadv1-lock-<端口>`，用 iptables `owner` 规则限制 `127.0.0.1:<端口>`。
+- 需要该服务器上存在一个指向同一 `host:port` 的 root 别名；没有时按钮会提示失败，不会改动任何配置。
+- 再次点击「解除限制」会移除规则；服务器重启后规则仍由 systemd 单元自动恢复。

@@ -599,6 +599,9 @@ function New-Worker($p) {
         LastError      = ''
         LastErrorFatal = $false
         LastTest       = $null
+        Lock           = [bool] $p.lock
+        LockUser       = [string] $p.lockUser
+        LockUid        = $(if ($p.lockUid) { [int] $p.lockUid } else { 0 })
         Job            = $null
         ErrLog         = (Join-Path $AppDir ('ssh-' + $id + '.log'))
         OutLog         = (Join-Path $AppDir ('ssh-' + $id + '.out'))
@@ -669,7 +672,7 @@ function Save-Profiles {
         $data = [ordered]@{
             version  = 2
             profiles = @($script:Workers | ForEach-Object {
-                [ordered]@{ id = $_.Id; alias = $_.Alias; localPort = $_.LocalPort; remotePort = $_.RemotePort; desired = $_.Desired }
+                [ordered]@{ id = $_.Id; alias = $_.Alias; localPort = $_.LocalPort; remotePort = $_.RemotePort; desired = $_.Desired; lock = [bool] $_.Lock; lockUser = $_.LockUser; lockUid = [int] $_.LockUid }
             })
         }
         Write-TextAtomic -Path $ProfilesFile -Text ($data | ConvertTo-Json -Depth 5)
@@ -1069,6 +1072,8 @@ function Get-WorkerStatus($w) {
         lastEvent  = $w.LastEvent
         lastError  = $w.LastError
         lastTest   = $(if ($w.LastTest) { [ordered]@{ ok = [bool] $w.LastTest.ok; text = $w.LastTest.text; time = $w.LastTest.time } } else { $null })
+        lock       = [bool] $w.Lock
+        lockUser   = [string] $w.LockUser
         warnings   = @($warnings)
     }
 }
@@ -1141,6 +1146,52 @@ function Get-QueryMap([string] $Query) {
     return $q
 }
 
+function Find-RootAlias([string] $Alias) {
+    $ep = Get-AliasEndpoint $Alias
+    if (-not $ep.Host) { return '' }
+    if ($ep.User -eq 'root') { return $Alias }
+    foreach ($a in @(Get-SshAliases)) {
+        if ($a -eq $Alias) { continue }
+        $e2 = Get-AliasEndpoint $a
+        if ($e2.Host -eq $ep.Host -and $e2.Port -eq $ep.Port -and $e2.User -eq 'root') { return $a }
+    }
+    return ''
+}
+
+function Get-RemoteIdentity([string] $Alias) {
+    try {
+        $out = @(& $script:Ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes $Alias 'id -u; id -un' 2>$null)
+        $lines = @($out | ForEach-Object { ([string] $_).Trim() } | Where-Object { $_ })
+        if ($lines.Count -ge 2 -and $lines[0] -match '^\d+$') {
+            return @{ Uid = [int] $lines[0]; User = [string] $lines[1] }
+        }
+    } catch { }
+    return $null
+}
+
+function Set-ProfileLock($Worker, [bool] $Enable) {
+    $ident = Get-RemoteIdentity $Worker.Alias
+    if (-not $ident) { return '无法以这条隧道的身份登录服务器，未做任何修改。' }
+    $admin = Find-RootAlias $Worker.Alias
+    if (-not $admin) { return '找不到同一台服务器的 root 别名，无法安装限制规则（改 iptables 需要 root）。' }
+    $file = Join-Path $PSScriptRoot $(if ($Enable) { 'lock-enable.sh' } else { 'lock-disable.sh' })
+    if (-not (Test-Path -LiteralPath $file)) { return ('缺少服务端脚本：' + $file) }
+    $text = (([System.IO.File]::ReadAllText($file) -replace "`r`n","`n") -replace "`r","").Replace('__PORT__', [string] $Worker.RemotePort).Replace('__UID__', [string] $ident.Uid)
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($text))
+    $remote = ("printf '%s' '{0}' | base64 -d | sh" -f $b64)
+    try {
+        $out = @(& $script:Ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes $admin $remote 2>&1)
+    } catch {
+        return ('服务器端执行失败：' + $_.Exception.Message)
+    }
+    $joined = (@($out | ForEach-Object { ([string] $_).Trim() } | Where-Object { $_ }) -join ' ')
+    if ($joined -notmatch 'OK') { return ('服务器端执行失败：' + $joined) }
+    $Worker.Lock = $Enable
+    $Worker.LockUser = [string] $ident.User
+    $Worker.LockUid = [int] $ident.Uid
+    Write-PanelLog ("[{0}] identity lock={1} user={2} uid={3} port={4}" -f $Worker.Alias, $Enable, $ident.User, $ident.Uid, $Worker.RemotePort)
+    return ''
+}
 function Invoke-ProfileAction([string] $Path, $q) {
     switch ($Path) {
         '/api/profile/add' {
@@ -1233,6 +1284,17 @@ function Invoke-ProfileAction([string] $Path, $q) {
             Save-Profiles
             Add-Event ("{0}: 重启" -f $w.Alias)
             return @{ ok = $true }
+        }
+        '/api/profile/lock' {
+            $w = Find-Worker ([string] $q['id'])
+            if (-not $w) { return @{ ok = $false; error = '隧道不存在（可能已被删除）。' } }
+            $enable = ([string] $q['enable'] -eq '1')
+            if ([string] $q['toggle'] -eq '1') { $enable = -not [bool] $w.Lock }
+            $err = Set-ProfileLock -Worker $w -Enable $enable
+            if ($err) { return @{ ok = $false; error = $err } }
+            Save-Profiles
+            Add-Event ("{0}: {1}（仅 {2} 可用）" -f $w.Alias, $(if ($enable) { '已限制访问身份' } else { '已解除访问限制' }), $w.LockUser)
+            return @{ ok = $true; lock = [bool] $w.Lock; lockUser = [string] $w.LockUser }
         }
         '/api/profile/test' {
             $w = Find-Worker ([string] $q['id'])
@@ -1664,6 +1726,10 @@ function Install-Panel {
     if ($PSCommandPath -ne $target) { Copy-Item -LiteralPath $PSCommandPath -Destination $target -Force }
     Unblock-File -LiteralPath $target -ErrorAction SilentlyContinue
     if ((Test-Path -LiteralPath $appSource) -and ($appSource -ne $appTarget)) { Copy-Item -LiteralPath $appSource -Destination $appTarget -Force }
+    foreach ($extra in @('lock-enable.sh', 'lock-disable.sh')) {
+        $extraSource = Join-Path (Split-Path -Parent $PSCommandPath) $extra
+        if (Test-Path -LiteralPath $extraSource) { Copy-Item -LiteralPath $extraSource -Destination (Join-Path $AppDir $extra) -Force }
+    }
     Unblock-File -LiteralPath $appTarget -ErrorAction SilentlyContinue
 
     # VBS 必须用 UTF-16（带 BOM）保存：用户名含中文时 ASCII 会把路径写成 ???

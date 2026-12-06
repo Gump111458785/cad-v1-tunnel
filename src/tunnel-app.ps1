@@ -617,6 +617,7 @@ $script:CardXaml = @'
       <Button x:Name="BtnRestart" Content="重启" Style="{DynamicResource BtnSm}" Margin="6,0,0,0" ToolTip="断开并立即重新建立隧道"/>
       <Button x:Name="BtnTest" Content="自检" Style="{DynamicResource BtnSm}" Margin="6,0,0,0" ToolTip="登录服务器，检查端口监听并通过隧道测试联网"/>
       <Button x:Name="BtnCopy" Content="复制代理命令" Style="{DynamicResource BtnSm}" Margin="6,0,0,0" ToolTip="复制 export http_proxy=… 命令，粘贴到服务器终端即可让当前 shell 走代理"/>
+      <Button x:Name="BtnLock" Content="限本身份" Style="{DynamicResource BtnSm}" Margin="6,0,0,0" ToolTip="只允许这条隧道登录的用户使用代理端口"/>
       <Button x:Name="BtnDelete" DockPanel.Dock="Right" Content="删除" Style="{DynamicResource BtnDanger}"/>
       <Button x:Name="BtnEdit" DockPanel.Dock="Right" Content="编辑" Style="{DynamicResource BtnText}" Margin="0,0,2,0"/>
       <Button x:Name="BtnLog" DockPanel.Dock="Right" Content="日志" Style="{DynamicResource BtnText}" Margin="0,0,2,0"/>
@@ -948,13 +949,14 @@ function New-Card([string] $Id) {
     $root = [Windows.Markup.XamlReader]::Parse($script:CardXaml)
     $c = @{ Id = $Id; Root = $root; LogOpen = $false; WarnSig = $null; ToggleMode = ''; Data = $null }
     foreach ($n in @('Dot', 'AliasText', 'HostText', 'Pill', 'StateText', 'LocalText', 'RemoteText', 'DetailText', 'TestText',
-            'WarnPanel', 'BtnToggle', 'BtnRestart', 'BtnTest', 'BtnCopy', 'BtnEdit', 'BtnLog', 'BtnDelete', 'LogBorder', 'LogBox')) {
+            'WarnPanel', 'BtnToggle', 'BtnRestart', 'BtnTest', 'BtnCopy', 'BtnLock', 'BtnEdit', 'BtnLog', 'BtnDelete', 'LogBorder', 'LogBox')) {
         $c[$n] = $root.FindName($n)
     }
-    foreach ($b in @('BtnToggle', 'BtnRestart', 'BtnTest', 'BtnCopy', 'BtnEdit', 'BtnLog', 'BtnDelete')) { $c[$b].Tag = $Id }
+    foreach ($b in @('BtnToggle', 'BtnRestart', 'BtnTest', 'BtnCopy', 'BtnLock', 'BtnEdit', 'BtnLog', 'BtnDelete')) { $c[$b].Tag = $Id }
     $c.BtnToggle.Add_Click({ Invoke-CardToggle ([string] $this.Tag) })
     $c.BtnRestart.Add_Click({ $id = [string] $this.Tag; Invoke-Action ("/api/profile/restart?id={0}" -f $id) '正在重启…' '已重启，正在重新连接' })
     $c.BtnTest.Add_Click({ Invoke-CardTest ([string] $this.Tag) })
+    $c.BtnLock.Add_Click({ $id = [string] $this.Tag; Invoke-Action ("/api/profile/lock?id={0}&toggle=1" -f $id) '正在更新访问限制…' '访问限制已更新' })
     $c.BtnCopy.Add_Click({ Copy-ProxyEnv ([string] $this.Tag) })
     $c.BtnEdit.Add_Click({ Start-Edit ([string] $this.Tag) })
     $c.BtnLog.Add_Click({ Toggle-Log ([string] $this.Tag) })
@@ -1024,6 +1026,13 @@ function Update-Card($c, $p) {
     $c.BtnRestart.IsEnabled = ($p.desired -eq 'running')
     $c.BtnTest.IsEnabled = -not [bool] $p.testing
     $c.BtnTest.Content = $(if ($p.testing) { '自检中…' } else { '自检' })
+    if ($p.lock) {
+        $c.BtnLock.Content = '解除限制'
+        $c.BtnLock.ToolTip = ('当前仅 {0} 可使用服务器端口 {1}，点击解除' -f $p.lockUser, $p.remotePort)
+    } else {
+        $c.BtnLock.Content = '限本身份'
+        $c.BtnLock.ToolTip = '只允许这条隧道登录的用户使用服务器端口（服务端按 UID 限制）'
+    }
 
     if ($script:EditId -eq $c.Id) { $c.Root.BorderBrush = $BrushWhite }
     else { $c.Root.ClearValue([System.Windows.Controls.Border]::BorderBrushProperty) }
@@ -1088,6 +1097,13 @@ function Invoke-CardTest([string] $Id) {
     if (-not $c) { return }
     $c.BtnTest.IsEnabled = $false
     $c.BtnTest.Content = '自检中…'
+    if ($p.lock) {
+        $c.BtnLock.Content = '解除限制'
+        $c.BtnLock.ToolTip = ('当前仅 {0} 可使用服务器端口 {1}，点击解除' -f $p.lockUser, $p.remotePort)
+    } else {
+        $c.BtnLock.Content = '限本身份'
+        $c.BtnLock.ToolTip = '只允许这条隧道登录的用户使用服务器端口（服务端按 UID 限制）'
+    }
     Invoke-Action ("/api/profile/test?id={0}" -f $Id) '' '自检已开始：正在登录服务器检查端口和联网（约 5-15 秒）'
 }
 
