@@ -1678,7 +1678,7 @@ function Install-Panel {
         ('shell.Run "powershell.exe -Sta -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{0}""", 0, False' -f $appTarget) + "`r`n"
     Set-Content -LiteralPath $appLauncher -Value $vbsApp -Encoding Unicode
 
-    $icoPath = Join-Path $AppDir 'app.ico'
+    $icoPath = Join-Path $AppDir ('app-{0}.ico' -f $AppVersion)
     try { Write-AppIcon $icoPath } catch { Write-Output "  （图标生成失败，将使用默认图标：$($_.Exception.Message)）" }
 
     Write-Output '[3/5] 注册计划任务（登录时启动，崩溃自动重启）'
