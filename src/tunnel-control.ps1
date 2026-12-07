@@ -65,10 +65,13 @@ $AliasPattern = '^[A-Za-z0-9_][A-Za-z0-9._@+:-]{0,127}$'
 # 判定为 OURS 必须同时满足：sshd 进程、无终端（stdin=/dev/null）、父进程是 sshd、
 # 进程属于当前登录用户、该会话对端 IPv4 与本次检查连接的来源 IP 一致。任何一项无法确认都不清理。
 # ---------------------------------------------------------------------------------------------
+# __TARGET_USER__：通过 root 别名清理普通用户残留会话时填入原隧道用户名；
+# 为空时以当前登录用户为准。无论哪种方式，inspect() 都要求 user == 该用户名才允许清理。
 $remoteScript = @'
 set -u
 port=__PORT__
 mode=__MODE__
+target_user='__TARGET_USER__'
 STATE=UNKNOWN
 pid=''
 user=''
@@ -77,7 +80,11 @@ peer=''
 client=''
 sport=''
 result=''
-me=$(id -un 2>/dev/null || echo '?')
+if [ -n "$target_user" ]; then
+  me=$target_user
+else
+  me=$(id -un 2>/dev/null || echo '?')
+fi
 hexport=$(printf '%04X' "$port")
 
 conn=${SSH_CONNECTION:-}
@@ -856,20 +863,25 @@ function Update-Worker($w) {
 # 远程检查（异步：ssh 子进程 + 文件重定向，主循环轮询结果，不再阻塞面板）
 # =============================================================================================
 
-function Start-RemoteJob($w, [string] $Mode, [string] $Purpose) {
+function Start-RemoteJob($w, [string] $Mode, [string] $Purpose, [string] $SshAlias = '', [string] $TargetUser = '', [switch] $ViaRoot) {
     if ($w.Job) { return $false }
     if ($w.Alias -notmatch $AliasPattern) { return $false }
+    if (-not $SshAlias) { $SshAlias = $w.Alias }
+    if ($SshAlias -notmatch $AliasPattern) { return $false }
+    if ($TargetUser -and $TargetUser -notmatch '^[A-Za-z0-9._@-]{1,64}$') { return $false }
+    $viaRoot = [bool] $ViaRoot
+    if ($SshAlias -ne $w.Alias) { $viaRoot = $true }
     $base = Join-Path $AppDir ('job-' + $w.Id)
     $job = @{
         Mode = $Mode; Purpose = $Purpose; Proc = $null
         In = "$base.in"; Out = "$base.out"; Err = "$base.err"
-        Deadline = (Get-Mono) + 45; Alias = $w.Alias; Port = $w.RemotePort
+        Deadline = (Get-Mono) + 45; Alias = $w.Alias; SshAlias = $SshAlias; TargetUser = $TargetUser; ViaRoot = $viaRoot; Port = $w.RemotePort
     }
     try {
         # 统一换行为 LF：Windows 上 git 可能把脚本检出成 CRLF，bash/sh 遇到 \r 会出错
-        $text = $remoteScript.Replace("`r", '').Replace('__PORT__', [string] [int] $w.RemotePort).Replace('__MODE__', $Mode)
+        $text = $remoteScript.Replace("`r", '').Replace('__PORT__', [string] [int] $w.RemotePort).Replace('__MODE__', $Mode).Replace('__TARGET_USER__', $TargetUser)
         [System.IO.File]::WriteAllText($job.In, $text, $script:Utf8NoBom)
-        $proc = Start-Process -FilePath $script:Ssh -ArgumentList ((Get-RemoteSshArgs $w.Alias) -join ' ') -PassThru -WindowStyle Hidden `
+        $proc = Start-Process -FilePath $script:Ssh -ArgumentList ((Get-RemoteSshArgs $SshAlias) -join ' ') -PassThru -WindowStyle Hidden `
             -RedirectStandardInput $job.In -RedirectStandardOutput $job.Out -RedirectStandardError $job.Err
         Register-Child $proc
         $job.Proc = $proc
@@ -931,7 +943,7 @@ function Get-RemoteStateText($w) {
         'OTHER_CLIENT' { return ("服务器端口 {0} 正被另一台机器（{1}）的隧道使用，不会自动清理。" -f $w.RemotePort, $rs.Peer) }
         'OTHER_USER'   { return ("服务器端口 {0} 正被用户 {1} 的 SSH 会话使用，不会自动清理。" -f $w.RemotePort, $rs.User) }
         'FOREIGN'      { return ("服务器端口 {0} 被其他程序占用：PID {1}（{2}）{3}" -f $w.RemotePort, $rs.Pid, $rs.User, $rs.Cmd) }
-        'NO_OWNER'     { return ("服务器端口 {0} 被占用，但无法识别占用进程（权限不足或内核残留）。" -f $w.RemotePort) }
+        'NO_OWNER'     { return ("服务器端口 {0} 被占用，但无法识别占用进程（普通用户读不到 sshd 的 /proc/pid/fd；有同服务器的 root 别名时会自动复查）。" -f $w.RemotePort) }
         'UNVERIFIED'   { return ("服务器端口 {0} 被你自己的 SSH 会话占用，但无法确认来自本机（IPv6 或读不到对端地址），为安全起见不自动清理。" -f $w.RemotePort) }
     }
     return ''
@@ -949,7 +961,7 @@ function Complete-RemoteJob($w, $job, $data) {
         $errText = [string] (Get-SshErrorHint ([string] $data['ERROR'])).Text
         $w.RemoteState = $null
     }
-    Write-PanelLog ("[{0}] remote {1}: state={2} result={3} err={4}" -f $w.Alias, $job.Mode, $state, $data['RESULT'], $data['ERROR'])
+    Write-PanelLog ("[{0}] remote {1}: state={2} result={3} err={4} viaRoot={5} ssh={6}" -f $w.Alias, $job.Mode, $state, $data['RESULT'], $data['ERROR'], [bool] $job.ViaRoot, [string] $job.SshAlias)
 
     if ($job.Purpose -eq 'test') {
         $time = (Get-Date).ToString('HH:mm:ss')
@@ -977,7 +989,7 @@ function Complete-RemoteJob($w, $job, $data) {
         }
         $ok = $listen -and ($http -eq '204' -or $tool -eq 'none')
         $w.LastTest = @{ ok = $ok; text = ($parts -join ' · '); time = $time }
-        if ($state -in @('OURS', 'FREE')) { $w.RemoteState = $null }
+        if ($state -in @('OURS', 'FREE') -or ($w.Established -and ($ok -or $state -eq 'NO_OWNER'))) { $w.RemoteState = $null }
         Add-Event ("{0}: 自检 {1}" -f $w.Alias, $w.LastTest.text)
         return
     }
@@ -987,6 +999,20 @@ function Complete-RemoteJob($w, $job, $data) {
         $w.LastEvent = "检查服务器端口失败：$errText，30 秒后重试"
         $w.NextAttempt = $now + 30
         return
+    }
+    # 普通用户读不到 sshd 的 /proc/<pid>/fd（PR_SET_DUMPABLE=0），会得到 NO_OWNER。
+    # 若有同服务器的 root 别名，则以原隧道用户名再复查一次；root 脚本仍按 user == 原用户校验。
+    if ($state -eq 'NO_OWNER' -and -not $job.ViaRoot) {
+        $admin = Find-RootAlias $w.Alias
+        $origUser = [string] (Get-AliasEndpoint $w.Alias).User
+        if ($admin -and $origUser -match '^[A-Za-z0-9._@-]{1,64}$') {
+            if (Start-RemoteJob $w 'clean' 'conflict' -SshAlias $admin -TargetUser $origUser -ViaRoot) {
+                $w.RemoteState = $null
+                $w.LastEvent = ("普通用户权限不足，正改用 {0} 以 {1} 身份复查服务器会话…" -f $admin, $origUser)
+                Add-Event ("{0}: {1}" -f $w.Alias, $w.LastEvent)
+                return
+            }
+        }
     }
     switch ($state) {
         'OURS' {
