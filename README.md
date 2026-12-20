@@ -170,6 +170,7 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\CadV1Tunnel\tunnel-c
 - Windows 内核级的僵尸监听套接字（进程已消失但端口仍在 LISTEN）无法通过 API 释放，只能重启系统；程序会识别、告警并自动换端口
 - 服务器端残留会话的自动清理只在 IPv4 下进行；如果你和同事在同一个 NAT 出口、并且用**同一个服务器账户**，对端 IP 无法区分，建议各自使用不同的服务器端口
 - 普通用户（非 root）登录时，sshd 会设置 `PR_SET_DUMPABLE=0`，普通用户读不到占用进程的 `/proc/<pid>/fd`，检查结果可能是 `NO_OWNER`。若 `~/.ssh/config` 中有同一台服务器的 root 别名，守护进程会自动用它、以**原隧道用户名**复查并清理自己遗留的会话（仍要求 sshd、`stdin=/dev/null`、父进程 sshd、用户名一致、对端 IP 一致）；没有 root 别名时只退避重试，不会误杀。
+- 断线（网络重置、休眠、合盖）后，服务器上的旧 `sshd` 会话要等 `ClientAliveInterval × ClientAliveCountMax`（或 TCP 超时）才会被回收；建议服务器 `sshd_config` 设置 `ClientAliveInterval 15`、`ClientAliveCountMax 3`，否则下次连接可能短暂遇到端口占用，需要等守护进程清理。
 - 反向转发只绑定服务器的 `127.0.0.1`，但**同一台服务器上的其他本地用户仍然可以使用这个端口**，多人共用的服务器请自行评估风险
 
 ## 按身份限制代理使用（限本身份）
